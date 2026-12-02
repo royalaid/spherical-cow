@@ -1,0 +1,928 @@
+//! Cross-platform copy-on-write filesystem primitives:
+//! - Linux Btrfs: `libbtrfsutil` O(1) subvolume snapshots + kernel `FIDEDUPERANGE`
+//! - macOS APFS: `clonefile(2)` in-kernel directory cloning + `statfs`
+//! - Windows ReFS 3.14+: `GetVolumePathNameW`/`GetVolumeInformationW` (`FILE_SUPPORTS_BLOCK_REFCOUNTING`)
+//!   + parallel `reflink-copy` (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`)
+
+use std::env;
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Btrfs,
+    Apfs,
+    Refs,
+    Unsupported,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Btrfs => "btrfs",
+            BackendKind::Apfs => "apfs",
+            BackendKind::Refs => "refs",
+            BackendKind::Unsupported => "unsupported",
+        }
+    }
+
+    /// True on filesystems where cloning is O(N) in file count (APFS `clonefile`, ReFS per-file
+    /// block cloning) so a same-volume pre-cloned ready pool enables O(1) atomic `rename` checkout.
+    pub fn uses_pool(self) -> bool {
+        matches!(self, BackendKind::Apfs | BackendKind::Refs)
+    }
+
+    /// True on filesystems where cloning preserves exact file inodes/mtimes/ctimes and only
+    /// changes `st_dev` (Linux Btrfs subvolume snapshots).
+    pub fn uses_dev_only_patch(self) -> bool {
+        matches!(self, BackendKind::Btrfs)
+    }
+}
+
+pub fn user_home_dir() -> PathBuf {
+    if let Ok(h) = env::var("HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    if let Ok(h) = env::var("USERPROFILE") {
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Canonicalize a path and strip Windows `\\?\` verbatim prefixes so Git for Windows accepts it.
+pub fn clean_canonicalize(path: &Path) -> PathBuf {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    canon
+}
+
+pub fn nearest_existing_ancestor(path: &Path) -> PathBuf {
+    let mut cur = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    };
+    while !cur.exists() {
+        let Some(p) = cur.parent() else { break };
+        if p == cur {
+            break;
+        }
+        cur = p.to_path_buf();
+    }
+    cur
+}
+
+pub fn real_git_bin() -> String {
+    if let Ok(v) = env::var("GIT_COW_REAL_GIT") {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"] {
+            if Path::new(candidate).exists() {
+                return candidate.to_string();
+            }
+        }
+        return "git".to_string();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/usr/bin/git").exists() {
+            return "/usr/bin/git".to_string();
+        }
+        return "git".to_string();
+    }
+    #[cfg(windows)]
+    {
+        "git".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        "git".to_string()
+    }
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Configure a child command for hidden, detached background execution.
+/// On Windows this sets `CREATE_NO_WINDOW` and redirects stdio to null so no console flashes.
+pub fn configure_background_cmd(cmd: &mut Command) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+/// Configure a foreground helper command (e.g. `git`) so it never flashes a console on Windows.
+pub fn configure_quiet_cmd(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+pub fn touch_mtime_now(path: &Path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// Resolve the cache directory for a given target worktree path (or default).
+///
+/// On Windows, when `GIT_COW_CACHE_DIR` is not set, places `.cow-wt-cache` on the target's own
+/// ReFS volume mount point (e.g. `%USERPROFILE%\.t3\worktrees\.cow-wt-cache`) so seeds, pool
+/// slots, and worktrees always live on the exact same ReFS volume.
+pub fn cache_root_for_target(target_hint: Option<&Path>) -> PathBuf {
+    if let Ok(v) = env::var("GIT_COW_CACHE_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(hint) = target_hint {
+            let probe = nearest_existing_ancestor(hint);
+            if let Some(mount) = win::volume_mount_point(&probe) {
+                if win::volume_supports_block_cloning(&mount) {
+                    return mount.join(".cow-wt-cache");
+                }
+            }
+        }
+        // Default on Windows: prefer `%USERPROFILE%\.t3\worktrees` if mounted on ReFS.
+        let t3_wt = user_home_dir().join(".t3").join("worktrees");
+        if t3_wt.exists() {
+            if let Some(mount) = win::volume_mount_point(&t3_wt) {
+                if win::volume_supports_block_cloning(&mount) {
+                    return mount.join(".cow-wt-cache");
+                }
+            }
+        }
+        if let Ok(local) = env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local).join("cow-wt").join("cache");
+            }
+        }
+        return user_home_dir().join(".cache").join("git-cow-worktree");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let default_root = if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                PathBuf::from(xdg).join("git-cow-worktree")
+            } else {
+                user_home_dir().join(".cache").join("git-cow-worktree")
+            }
+        } else {
+            user_home_dir().join(".cache").join("git-cow-worktree")
+        };
+        // If the target worktree (or ~/.t3/worktrees, following symlinks) lives on a different
+        // APFS volume than ~/.cache (e.g. a dedicated ~/git APFS volume), place `.cow-wt-cache`
+        // on that volume's mount point so APFS clonefile + rename stay same-volume.
+        let probe_hint = target_hint
+            .map(nearest_existing_ancestor)
+            .or_else(|| {
+                let t3_wt = user_home_dir().join(".t3").join("worktrees");
+                t3_wt.exists().then_some(t3_wt)
+            });
+        if let Some(hint) = probe_hint {
+            let real_hint = clean_canonicalize(&hint);
+            let default_probe = nearest_existing_ancestor(&default_root);
+            if macos::is_apfs(&real_hint) && !macos::same_apfs_volume(&real_hint, &default_probe) {
+                if let Some(mnt) = macos::apfs_mount_point(&real_hint) {
+                    let vol_cache = mnt.join(".cow-wt-cache");
+                    if vol_cache.exists() || fs::create_dir_all(&vol_cache).is_ok() {
+                        return vol_cache;
+                    }
+                }
+            }
+        }
+        return default_root;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = target_hint;
+        if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("git-cow-worktree");
+            }
+        }
+        user_home_dir().join(".cache").join("git-cow-worktree")
+    }
+}
+
+/// Exclusive advisory file lock backed by `std::fs::File::lock` / `try_lock` (cross-platform).
+pub struct FileLock {
+    file: File,
+}
+
+impl FileLock {
+    pub fn lock(path: &Path, nonblocking: bool) -> io::Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if nonblocking {
+            match file.try_lock() {
+                Ok(()) => Ok(Some(Self { file })),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Error(e)) => Err(e),
+            }
+        } else {
+            file.lock()?;
+            Ok(Some(Self { file }))
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux Btrfs backend
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+
+    #[repr(C)]
+    struct QgroupInherit {
+        _private: [u8; 0],
+    }
+
+    unsafe extern "C" {
+        fn btrfs_util_strerror(err: c_int) -> *const c_char;
+        fn btrfs_util_subvolume_is_valid(path: *const c_char) -> c_int;
+        fn btrfs_util_subvolume_set_read_only(path: *const c_char, read_only: bool) -> c_int;
+        fn btrfs_util_subvolume_create(
+            path: *const c_char,
+            flags: c_int,
+            unused: *mut u64,
+            qgroup_inherit: *mut QgroupInherit,
+        ) -> c_int;
+        fn btrfs_util_subvolume_snapshot(
+            source: *const c_char,
+            path: *const c_char,
+            flags: c_int,
+            unused: *mut u64,
+            qgroup_inherit: *mut QgroupInherit,
+        ) -> c_int;
+    }
+
+    fn err_msg(code: c_int) -> String {
+        unsafe {
+            let ptr = btrfs_util_strerror(code);
+            if ptr.is_null() {
+                format!("btrfsutil error {code}")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FsId {
+        pub f_type: i64,
+        pub fsid: u64,
+    }
+
+    pub fn statfs_id(path: &Path) -> io::Result<FsId> {
+        let st = rustix::fs::statfs(path).map_err(io::Error::from)?;
+        let vfs = rustix::fs::statvfs(path).map_err(io::Error::from)?;
+        Ok(FsId {
+            f_type: st.f_type as i64,
+            fsid: vfs.f_fsid,
+        })
+    }
+
+    pub fn is_btrfs(path: &Path) -> bool {
+        statfs_id(path).is_ok_and(|id| id.f_type == BTRFS_SUPER_MAGIC)
+    }
+
+    pub fn same_btrfs_fs(a: &Path, b: &Path) -> bool {
+        match (statfs_id(a), statfs_id(b)) {
+            (Ok(ia), Ok(ib)) => {
+                ia.f_type == BTRFS_SUPER_MAGIC
+                    && ib.f_type == BTRFS_SUPER_MAGIC
+                    && ia.fsid == ib.fsid
+            }
+            _ => false,
+        }
+    }
+
+    pub fn create_subvolume(path: &Path) -> io::Result<()> {
+        let c = c_path(path)?;
+        let rc = unsafe {
+            btrfs_util_subvolume_create(c.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "create_subvolume({}): {}",
+                path.display(),
+                err_msg(rc)
+            )))
+        }
+    }
+
+    pub fn create_snapshot(source: &Path, dest: &Path) -> io::Result<()> {
+        let cs = c_path(source)?;
+        let cd = c_path(dest)?;
+        let rc = unsafe {
+            btrfs_util_subvolume_snapshot(
+                cs.as_ptr(),
+                cd.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "create_snapshot({} -> {}): {}",
+                source.display(),
+                dest.display(),
+                err_msg(rc)
+            )))
+        }
+    }
+
+    pub fn set_subvolume_read_only(path: &Path, read_only: bool) -> io::Result<()> {
+        let c = c_path(path)?;
+        let rc = unsafe { btrfs_util_subvolume_set_read_only(c.as_ptr(), read_only) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "set_subvolume_read_only({}, {}): {}",
+                path.display(),
+                read_only,
+                err_msg(rc)
+            )))
+        }
+    }
+
+    pub fn is_subvolume(path: &Path) -> bool {
+        c_path(path)
+            .map(|c| unsafe { btrfs_util_subvolume_is_valid(c.as_ptr()) == 0 })
+            .unwrap_or(false)
+    }
+
+    /// Linux `FIDEDUPERANGE` ioctl (`_IOWR(0x94, 54, struct file_dedupe_range)`).
+    pub fn dedupe_file_pair(src: &Path, dst: &Path, file_len: u64) -> io::Result<u64> {
+        const FIDEDUPERANGE: libc::c_ulong = 0xc018_9436;
+        const CHUNK_LEN: u64 = 16 * 1024 * 1024;
+
+        #[repr(C)]
+        struct FileDedupeRangeInfo {
+            dest_fd: i64,
+            dest_offset: u64,
+            bytes_deduped: u64,
+            status: i32,
+            reserved: u32,
+        }
+
+        #[repr(C)]
+        struct FileDedupeRangeOne {
+            src_offset: u64,
+            src_length: u64,
+            dest_count: u16,
+            reserved1: u16,
+            reserved2: u32,
+            info: [FileDedupeRangeInfo; 1],
+        }
+
+        let src_file = File::open(src)?;
+        let dst_file = File::open(dst)
+            .or_else(|_| fs::OpenOptions::new().read(true).write(true).open(dst))?;
+
+        let mut total_deduped = 0u64;
+        let mut offset = 0u64;
+        while offset < file_len {
+            let chunk = (file_len - offset).min(CHUNK_LEN);
+            let mut req = FileDedupeRangeOne {
+                src_offset: offset,
+                src_length: chunk,
+                dest_count: 1,
+                reserved1: 0,
+                reserved2: 0,
+                info: [FileDedupeRangeInfo {
+                    dest_fd: dst_file.as_raw_fd() as i64,
+                    dest_offset: offset,
+                    bytes_deduped: 0,
+                    status: 0,
+                    reserved: 0,
+                }],
+            };
+            let rc = unsafe { libc::ioctl(src_file.as_raw_fd(), FIDEDUPERANGE as _, &mut req) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let info = &req.info[0];
+            if info.status < 0 {
+                return Err(io::Error::from_raw_os_error(-info.status));
+            }
+            if info.status == 1 {
+                break;
+            }
+            total_deduped += info.bytes_deduped;
+            if info.bytes_deduped == 0 {
+                break;
+            }
+            offset += info.bytes_deduped;
+        }
+        Ok(total_deduped)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS APFS backend
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{CStr, CString};
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
+    const CLONE_NOOWNERCOPY: libc::c_uint = 0x0002;
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    pub fn is_apfs(path: &Path) -> bool {
+        let Ok(c) = c_path(path) else { return false };
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
+        if rc != 0 {
+            return false;
+        }
+        let fs_type = unsafe { CStr::from_ptr(buf.f_fstypename.as_ptr()) };
+        fs_type.to_bytes() == b"apfs"
+    }
+
+    pub fn apfs_mount_point(path: &Path) -> Option<std::path::PathBuf> {
+        let c = c_path(path).ok()?;
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
+        if rc != 0 {
+            return None;
+        }
+        let fs_type = unsafe { CStr::from_ptr(buf.f_fstypename.as_ptr()) };
+        if fs_type.to_bytes() != b"apfs" {
+            return None;
+        }
+        let mnt = unsafe { CStr::from_ptr(buf.f_mntonname.as_ptr()) };
+        let s = std::ffi::OsStr::from_bytes(mnt.to_bytes());
+        if s.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(s))
+        }
+    }
+
+    pub fn same_apfs_volume(a: &Path, b: &Path) -> bool {
+        if !is_apfs(a) || !is_apfs(b) {
+            return false;
+        }
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => false,
+        }
+    }
+
+    /// In-kernel APFS directory clone via `clonefile(2)`.
+    pub fn clone_dir_apfs(src: &Path, dst: &Path) -> io::Result<()> {
+        let cs = c_path(src)?;
+        let cd = c_path(dst)?;
+        let rc = unsafe { libc::clonefile(cs.as_ptr(), cd.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows ReFS backend
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win {
+    use rayon::prelude::*;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
+
+    fn to_wide_nul(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    fn trim_nul(buf: &[u16]) -> &[u16] {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        &buf[..len]
+    }
+
+    pub fn volume_mount_point(path: &Path) -> Option<PathBuf> {
+        let wide = to_wide_nul(path);
+        let mut out = vec![0u16; 1024];
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+        if ok == 0 {
+            return None;
+        }
+        let s = OsString::from_wide(trim_nul(&out));
+        let p = PathBuf::from(s);
+        if p.as_os_str().is_empty() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+
+    pub fn volume_guid(mount_point: &Path) -> Option<String> {
+        let mut s = mount_point.as_os_str().encode_wide().collect::<Vec<u16>>();
+        if s.last().copied() != Some(b'\\' as u16) {
+            s.push(b'\\' as u16);
+        }
+        s.push(0);
+        let mut out = vec![0u16; 128];
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(s.as_ptr(), out.as_mut_ptr(), out.len() as u32)
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(trim_nul(&out)))
+    }
+
+    pub fn volume_supports_block_cloning(mount_point: &Path) -> bool {
+        let mut s = mount_point.as_os_str().encode_wide().collect::<Vec<u16>>();
+        if s.last().copied() != Some(b'\\' as u16) {
+            s.push(b'\\' as u16);
+        }
+        s.push(0);
+        let mut flags = 0u32;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                s.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut flags,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        ok != 0 && (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
+    }
+
+    pub fn is_refs_block_cloning(path: &Path) -> bool {
+        volume_mount_point(path).is_some_and(|m| volume_supports_block_cloning(&m))
+    }
+
+    pub fn same_refs_volume(a: &Path, b: &Path) -> bool {
+        let (Some(ma), Some(mb)) = (volume_mount_point(a), volume_mount_point(b)) else {
+            return false;
+        };
+        if !volume_supports_block_cloning(&ma) {
+            return false;
+        }
+        match (volume_guid(&ma), volume_guid(&mb)) {
+            (Some(ga), Some(gb)) => ga == gb,
+            _ => false,
+        }
+    }
+
+    enum EntryKind {
+        File,
+        SymlinkFile,
+        SymlinkDir,
+    }
+
+    /// Clone a directory tree in parallel on Windows ReFS using `FSCTL_DUPLICATE_EXTENTS_TO_FILE`
+    /// (`reflink_copy::reflink`) with safe per-file copy fallback for tiny/empty edge cases.
+    pub fn clone_dir_refs(src: &Path, dst: &Path) -> io::Result<()> {
+        fs::create_dir_all(dst)?;
+
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut items: Vec<(PathBuf, PathBuf, EntryKind)> = Vec::new();
+        let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
+
+        while let Some((cur_src, cur_dst)) = stack.pop() {
+            for entry in fs::read_dir(&cur_src)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let s = entry.path();
+                let d = cur_dst.join(name);
+                let meta = fs::symlink_metadata(&s)?;
+                if meta.file_type().is_symlink() {
+                    let is_dir_link = fs::metadata(&s).map(|m| m.is_dir()).unwrap_or(false);
+                    items.push((
+                        s,
+                        d,
+                        if is_dir_link {
+                            EntryKind::SymlinkDir
+                        } else {
+                            EntryKind::SymlinkFile
+                        },
+                    ));
+                } else if meta.is_dir() {
+                    dirs.push(d.clone());
+                    stack.push((s, d));
+                } else if meta.is_file() {
+                    items.push((s, d, EntryKind::File));
+                }
+            }
+        }
+
+        // Create all destination directories first so parallel file cloning needs no mkdir races.
+        for d in dirs {
+            fs::create_dir_all(&d)?;
+        }
+
+        items.par_iter().try_for_each(|(s, d, kind)| -> io::Result<()> {
+            match kind {
+                EntryKind::File => {
+                    if reflink_copy::reflink(s, d).is_err() {
+                        // Clean any partial file and fall back to standard copy for this entry.
+                        let _ = fs::remove_file(d);
+                        fs::copy(s, d)?;
+                    }
+                    Ok(())
+                }
+                EntryKind::SymlinkFile => {
+                    let target = fs::read_link(s)?;
+                    std::os::windows::fs::symlink_file(target, d)
+                }
+                EntryKind::SymlinkDir => {
+                    let target = fs::read_link(s)?;
+                    std::os::windows::fs::symlink_dir(target, d)
+                }
+            }
+        })?;
+
+        Ok(())
+    }
+
+    pub fn clear_readonly_recursive(path: &Path) {
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&cur, perms);
+                }
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    if let Ok(rd) = fs::read_dir(&cur) {
+                        for entry in rd.flatten() {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public cross-platform dispatch
+// ---------------------------------------------------------------------------
+
+pub fn backend_kind(path: &Path) -> BackendKind {
+    let probe = nearest_existing_ancestor(path);
+    #[cfg(target_os = "linux")]
+    {
+        if linux::is_btrfs(&probe) {
+            return BackendKind::Btrfs;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if macos::is_apfs(&probe) {
+            return BackendKind::Apfs;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win::is_refs_block_cloning(&probe) {
+            return BackendKind::Refs;
+        }
+    }
+    BackendKind::Unsupported
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_btrfs(path: &Path) -> bool {
+    backend_kind(path) == BackendKind::Btrfs
+}
+
+pub fn same_cow_volume(a: &Path, b: &Path) -> Option<BackendKind> {
+    let pa = nearest_existing_ancestor(a);
+    let pb = nearest_existing_ancestor(b);
+    #[cfg(target_os = "linux")]
+    {
+        if linux::same_btrfs_fs(&pa, &pb) {
+            return Some(BackendKind::Btrfs);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if macos::same_apfs_volume(&pa, &pb) {
+            return Some(BackendKind::Apfs);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win::same_refs_volume(&pa, &pb) {
+            return Some(BackendKind::Refs);
+        }
+    }
+    None
+}
+
+pub fn prepare_seed_dir(path: &Path, kind: BackendKind) -> io::Result<()> {
+    match kind {
+        #[cfg(target_os = "linux")]
+        BackendKind::Btrfs => linux::create_subvolume(path),
+        BackendKind::Apfs | BackendKind::Refs => fs::create_dir_all(path),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported CoW filesystem backend",
+        )),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn finalize_seed_dir(path: &Path, kind: BackendKind) -> io::Result<()> {
+    match kind {
+        #[cfg(target_os = "linux")]
+        BackendKind::Btrfs => linux::set_subvolume_read_only(path, true),
+        BackendKind::Apfs | BackendKind::Refs => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+pub fn clone_tree_cow(src: &Path, dst: &Path, kind: BackendKind) -> io::Result<()> {
+    match kind {
+        #[cfg(target_os = "linux")]
+        BackendKind::Btrfs => linux::create_snapshot(src, dst),
+        #[cfg(target_os = "macos")]
+        BackendKind::Apfs => macos::clone_dir_apfs(src, dst),
+        #[cfg(windows)]
+        BackendKind::Refs => win::clone_dir_refs(src, dst),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported CoW filesystem backend",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn stat_dev(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(path)?.dev())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stat_dev(_path: &Path) -> io::Result<u64> {
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+pub fn dedupe_file_pair(src: &Path, dst: &Path, file_len: u64) -> io::Result<u64> {
+    linux::dedupe_file_pair(src, dst, file_len)
+}
+
+/// Remove a directory or (possibly read-only) Btrfs subvolume unprivileged.
+pub fn remove_subvol_or_tree(path: &Path) {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            let _ = fs::remove_file(path);
+            return;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let files_sub = path.join("files");
+        if files_sub.is_dir() && linux::is_subvolume(&files_sub) {
+            let _ = linux::set_subvolume_read_only(&files_sub, false);
+        }
+        if linux::is_subvolume(path) {
+            let _ = linux::set_subvolume_read_only(path, false);
+        }
+    }
+    if fs::remove_dir_all(path).is_err() {
+        #[cfg(windows)]
+        {
+            win::clear_readonly_recursive(path);
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn discard_atomic(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        remove_subvol_or_tree(path);
+        return;
+    };
+    let trashed = path.with_file_name(format!(
+        "{name}.trash-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    ));
+    if fs::rename(path, &trashed).is_ok() {
+        remove_subvol_or_tree(&trashed);
+    } else {
+        remove_subvol_or_tree(path);
+    }
+}

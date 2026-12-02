@@ -1,0 +1,38 @@
+[package]
+name = "cow-wt"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/royalaid/cow-wt"
+description = "One-off copy-on-write Git worktree CLI for Linux Btrfs, macOS APFS, Windows ReFS, and T3 Code worktreeLayout"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+gix-index = { version = "0.58", features = ["sha1"] }
+rayon = "1.10"
+reflink-copy = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.16", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1.0", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemServices",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
