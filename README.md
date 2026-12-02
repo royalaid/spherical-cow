@@ -1,10 +1,10 @@
-# cow-wt
+# Spherical Cow
 
-Copy-on-write (CoW) Git worktree CLI in Rust for **Linux Btrfs**, **macOS APFS**, and **Windows ReFS 3.14+**, with built-in entrypoints for [T3 Code](https://github.com/pingdotgg/t3code)'s `t3.json` `worktreeLayout` (`create` / `remove`).
+Copy-on-write (CoW) Git worktree CLI (`cow-wt`) in Rust for **Linux Btrfs**, **macOS APFS**, and **Windows ReFS 3.14+**, with built-in entrypoints for [T3 Code](https://github.com/pingdotgg/t3code)'s `t3.json` `worktreeLayout` (`create` / `remove`).
 
 > **Note: this is a one-off personal tool.**
 >
-> `cow-wt` was built for one specific multi-OS workstation setup (Linux Btrfs, macOS APFS with separate code/worktree volumes, Windows 11 with a dedicated ReFS worktree volume, and T3 Code). It is shared as-is as a working reference, not maintained as a general-purpose CLI with backwards-compatibility guarantees, issue triage, or support.
+> Spherical Cow (`cow-wt`) was built for one specific multi-OS workstation setup (Linux Btrfs, macOS APFS with separate code/worktree volumes, Windows 11 with a dedicated ReFS worktree volume, and T3 Code). Like a spherical cow in a vacuum, it makes simplifying assumptions tailored to that exact environment and is shared as-is as a working reference, not maintained as a general-purpose CLI with backwards-compatibility guarantees, issue triage, or support.
 >
 > **If you want to use it, please fork this repository and adapt it to your own setup** (your volume layout, cache directory defaults, Git hooks, ignored build cache list, and editor/agent wrapper).
 

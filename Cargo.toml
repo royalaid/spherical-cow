@@ -1,11 +1,15 @@
 [package]
-name = "cow-wt"
+name = "spherical-cow"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
-repository = "https://github.com/royalaid/cow-wt"
-description = "One-off copy-on-write Git worktree CLI for Linux Btrfs, macOS APFS, Windows ReFS, and T3 Code worktreeLayout"
+repository = "https://github.com/royalaid/spherical-cow"
+description = "Spherical Cow (cow-wt): one-off copy-on-write Git worktree CLI for Linux Btrfs, macOS APFS, Windows ReFS, and T3 Code worktreeLayout"
+
+[[bin]]
+name = "cow-wt"
+path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
