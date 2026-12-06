@@ -223,6 +223,7 @@ impl BuildStore {
         self.root.join("staging")
     }
 
+    #[allow(dead_code)]
     pub fn native_wrappers_dir(&self) -> PathBuf {
         self.root.join("native-wrappers")
     }

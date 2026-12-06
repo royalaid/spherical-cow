@@ -8,6 +8,7 @@
 //! `OUT_DIR`.
 
 use crate::build_store::{BuildStore, NativeObjManifest, now_unix_secs};
+#[cfg(unix)]
 use crate::platform;
 use sha2::{Digest, Sha256};
 use std::env;
@@ -103,17 +104,6 @@ fn find_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
             if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
                 return Some(cand);
             }
-        }
-    }
-    None
-}
-
-#[cfg(not(unix))]
-fn find_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
-    for dir in dirs {
-        let cand = dir.join(name);
-        if cand.is_file() {
-            return Some(cand);
         }
     }
     None

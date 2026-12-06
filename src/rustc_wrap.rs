@@ -268,8 +268,28 @@ struct ParsedRustc {
     native_search_dirs: Vec<PathBuf>,
     link_libs: Vec<String>,
     has_custom_link_args: bool,
+    #[allow(dead_code)]
+    has_custom_linker: bool,
+    #[allow(dead_code)]
+    links_native_output: bool,
+    #[allow(dead_code)]
+    target_triple: Option<String>,
+    #[allow(dead_code)]
+    has_debuginfo: bool,
+    #[allow(dead_code)]
+    split_debuginfo: Option<String>,
     has_remap_path_prefix: bool,
     unsupported: bool,
+}
+
+impl ParsedRustc {
+    #[cfg(target_os = "macos")]
+    fn is_apple_target(&self) -> bool {
+        match &self.target_triple {
+            None => true,
+            Some(t) => !t.ends_with(".json") && t.contains("-apple-"),
+        }
+    }
 }
 
 fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> {
@@ -289,6 +309,12 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
     let mut native_search_dirs: Vec<PathBuf> = Vec::new();
     let mut link_libs: Vec<String> = Vec::new();
     let mut has_custom_link_args = false;
+    let mut has_custom_linker = false;
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut is_test_harness = false;
+    let mut target_triple: Option<String> = None;
+    let mut has_debuginfo = false;
+    let mut split_debuginfo: Option<String> = None;
     let mut has_remap_path_prefix = false;
     let mut unsupported = false;
 
@@ -364,6 +390,50 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
+        if a == "-g" {
+            has_debuginfo = true;
+            i += 1;
+            continue;
+        }
+        if a == "-O" {
+            i += 1;
+            continue;
+        }
+        if a == "--test" {
+            is_test_harness = true;
+            i += 1;
+            continue;
+        }
+        if a == "--target" {
+            target_triple = args.get(i + 1).and_then(|v| v.to_str()).map(str::to_string);
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("--target=") {
+            target_triple = Some(rest.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--crate-type" {
+            if let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) {
+                for part in val.split(',') {
+                    if !part.is_empty() {
+                        crate_types.push(part.to_string());
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--crate-type=") {
+            for part in val.split(',') {
+                if !part.is_empty() {
+                    crate_types.push(part.to_string());
+                }
+            }
+            i += 1;
+            continue;
+        }
         if a == "--crate-name" {
             crate_name = args.get(i + 1).and_then(|v| v.to_str()).map(str::to_string);
             i += 2;
@@ -424,39 +494,59 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
-        if a == "-C" {
-            if let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) {
-                if let Some(ef) = val.strip_prefix("extra-filename=") {
-                    extra_filename = ef.to_string();
-                } else if val.starts_with("incremental=") {
-                    incremental_arg_indices.push(i);
-                    incremental_arg_indices.push(i + 1);
-                } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
-                    has_custom_link_args = true;
-                } else if val.starts_with("instrument-coverage")
-                    || val.starts_with("profile-generate")
-                    || val.starts_with("profile-use")
-                {
-                    unsupported = true;
+        if a == "-C"
+            || (a.starts_with("-C") && a.len() > 2)
+            || a == "--codegen"
+            || a.starts_with("--codegen=")
+        {
+            let separate = a == "-C" || a == "--codegen";
+            let maybe_val = if separate {
+                args.get(i + 1).and_then(|v| v.to_str())
+            } else {
+                a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen="))
+            };
+            if let Some(val) = maybe_val {
+                let (raw_key, opt_val) = match val.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (val, None),
+                };
+                // rustc accepts both `-` and `_` interchangeably in `-C` option names.
+                let key = raw_key.replace('_', "-");
+                match key.as_str() {
+                    "extra-filename" => {
+                        if let Some(ef) = opt_val {
+                            extra_filename = ef.to_string();
+                        }
+                    }
+                    "incremental" => {
+                        if opt_val.is_some() {
+                            incremental_arg_indices.push(i);
+                            if separate {
+                                incremental_arg_indices.push(i + 1);
+                            }
+                        }
+                    }
+                    "link-arg" | "link-args" => {
+                        has_custom_link_args = true;
+                    }
+                    "linker" | "linker-flavor" => {
+                        has_custom_linker = true;
+                    }
+                    "debuginfo" => {
+                        has_debuginfo = !matches!(opt_val, Some("0" | "none"));
+                    }
+                    "split-debuginfo" => {
+                        if let Some(sd) = opt_val {
+                            split_debuginfo = Some(sd.to_string());
+                        }
+                    }
+                    "instrument-coverage" | "profile-generate" | "profile-use" => {
+                        unsupported = true;
+                    }
+                    _ => {}
                 }
             }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("-C") {
-            if let Some(ef) = val.strip_prefix("extra-filename=") {
-                extra_filename = ef.to_string();
-            } else if val.starts_with("incremental=") {
-                incremental_arg_indices.push(i);
-            } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
-                has_custom_link_args = true;
-            } else if val.starts_with("instrument-coverage")
-                || val.starts_with("profile-generate")
-                || val.starts_with("profile-use")
-            {
-                unsupported = true;
-            }
-            i += 1;
+            i += if separate { 2 } else { 1 };
             continue;
         }
         if a == "--extern" {
@@ -475,6 +565,19 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
+        // Any combined short-option cluster not explicitly handled above (e.g. `-gO`, `-OgC...`,
+        // `-OCdebuginfo=2`) passes straight through to stock rustc so flags like `-g` or `-C`
+        // tucked inside a cluster can never bypass our guards.
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 2
+            && !matches!(
+                a.as_bytes()[1],
+                b'A' | b'W' | b'D' | b'F' | b'Z' | b'L' | b'l' | b'C' | b'o'
+            )
+        {
+            unsupported = true;
+        }
         i += 1;
     }
 
@@ -485,6 +588,27 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         && emits.iter().any(|e| e == "metadata")
         && emits.iter().all(|e| e == "metadata" || e == "dep-info");
     let has_incremental = !incremental_arg_indices.is_empty();
+    let links_native_output = is_test_harness
+        || crate_types.is_empty()
+        || crate_types
+            .iter()
+            .any(|t| matches!(t.as_str(), "bin" | "dylib" | "cdylib" | "proc-macro"));
+
+    // On macOS, packed split-debuginfo (explicit `split-debuginfo=packed` or rustc's default when
+    // debuginfo is enabled without `-C split-debuginfo=`) invokes `dsymutil` and emits a `.dSYM`
+    // directory bundle that our regular-file store cannot restore; bypass caching cleanly.
+    #[cfg(target_os = "macos")]
+    {
+        let is_apple = match &target_triple {
+            None => true,
+            Some(t) => !t.ends_with(".json") && t.contains("-apple-"),
+        };
+        let uses_packed_dsym = split_debuginfo.as_deref() == Some("packed")
+            || (has_debuginfo && split_debuginfo.is_none());
+        if !metadata_only && links_native_output && is_apple && uses_packed_dsym {
+            unsupported = true;
+        }
+    }
 
     Some(ParsedRustc {
         is_clippy,
@@ -499,6 +623,11 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         native_search_dirs,
         link_libs,
         has_custom_link_args,
+        has_custom_linker,
+        links_native_output,
+        target_triple,
+        has_debuginfo,
+        split_debuginfo,
         has_remap_path_prefix,
         unsupported,
     })
@@ -1556,6 +1685,8 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
         exec_args.push(a.clone());
     }
     let user_arg_len = exec_args.len();
+    #[allow(unused_mut)]
+    let mut injected_oso_prefix = false;
     if relocate_ws {
         for sp in &ws_spellings {
             exec_args.push(OsString::from(format!(
@@ -1567,6 +1698,32 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
                 "--remap-path-prefix={bo}={OUT_DIR_PLACEHOLDER_PREFIX}{}",
                 parsed.crate_name
             )));
+        }
+        // On macOS, Apple ld64 embeds absolute `.o`/`.rlib` paths into Mach-O N_OSO STABS debug
+        // maps even with `--remap-path-prefix`; pass `-Wl,-oso_prefix,<ws_root>/` so linked
+        // debug binaries strip the checkout prefix and remain relocatable across worktrees.
+        #[cfg(target_os = "macos")]
+        if !parsed.metadata_only
+            && !parsed.has_custom_linker
+            && parsed.links_native_output
+            && parsed.is_apple_target()
+        {
+            let matching_sp = ws_spellings
+                .iter()
+                .find(|sp| out_dir_str.starts_with(sp.as_str()))
+                .or_else(|| ws_spellings.last());
+            if let Some(sp) = matching_sp {
+                if !sp.is_empty() && !sp.contains(',') {
+                    let prefix = if sp.ends_with('/') {
+                        sp.clone()
+                    } else {
+                        format!("{sp}/")
+                    };
+                    exec_args.push(OsString::from("-C"));
+                    exec_args.push(OsString::from(format!("link-arg=-Wl,-oso_prefix,{prefix}")));
+                    injected_oso_prefix = true;
+                }
+            }
         }
     }
 
@@ -1587,6 +1744,9 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
         b"rustc\0".as_slice()
     });
     feed(if relocate_ws { b"reloc1\0" } else { b"reloc0\0" });
+    if injected_oso_prefix {
+        feed(b"oso1\0");
+    }
     feed(comp_id.as_bytes());
     feed(b"\0");
 
