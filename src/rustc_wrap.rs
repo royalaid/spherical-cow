@@ -716,20 +716,30 @@ fn hash_external_native_links(
         return None;
     }
 
-    // Preserve exact compiler CLI `-L` search order and require every native search dir to live
-    // inside already-hashed `OUT_DIR` so neither CLI `-l` nor inline `#[link]` attributes can
-    // silently pull an unhashed external or shadowing library.
-    let search_dirs: Vec<PathBuf> = parsed
-        .native_search_dirs
-        .iter()
-        .map(|d| if d.is_absolute() { d.clone() } else { cwd.join(d) })
-        .collect();
+    // Preserve exact compiler CLI `-L` search order and canonicalize both `OUT_DIR` and every
+    // `-L` directory before checking containment so `..` segments (e.g. `$OUT_DIR/../external`)
+    // or symlinks cannot bypass the check; fail closed if canonicalization fails.
+    let canon_build_out = match build_out_dir {
+        Some(bo) => match fs::canonicalize(bo) {
+            Ok(c) => Some(c),
+            Err(_) => return None,
+        },
+        None => None,
+    };
 
-    if search_dirs
-        .iter()
-        .any(|d| !build_out_dir.is_some_and(|bo| d.starts_with(bo)))
-    {
-        return None;
+    let mut search_dirs: Vec<PathBuf> = Vec::with_capacity(parsed.native_search_dirs.len());
+    for d in &parsed.native_search_dirs {
+        let abs = if d.is_absolute() { d.clone() } else { cwd.join(d) };
+        let Ok(canon) = fs::canonicalize(&abs) else {
+            return None;
+        };
+        if !canon_build_out
+            .as_ref()
+            .is_some_and(|bo| canon.starts_with(bo))
+        {
+            return None;
+        }
+        search_dirs.push(canon);
     }
 
     if parsed.link_libs.is_empty() {

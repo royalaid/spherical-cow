@@ -596,6 +596,87 @@ fn main() {
         "302",
         "earlier target-local -L archive change must invalidate cache"
     );
+
+    // S1 parent-relative regression: inline `#[link(name = "extlib", kind = "static")]` with
+    // `-L native=<OUT_DIR>/../external` must bypass caching via canonicalized containment check.
+    let rel_pkg = root.join("inline-link-pkg");
+    let ext_dir = root.join("ext-native");
+    fs::create_dir_all(rel_pkg.join("src")).unwrap();
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        rel_pkg.join("Cargo.toml"),
+        "[package]\nname = \"inlinelink\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        rel_pkg.join("build.rs"),
+        r#"
+use std::env;
+use std::path::PathBuf;
+fn main() {
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    // Emit a parent-relative `-L` path starting lexically with OUT_DIR that escapes OUT_DIR.
+    let parent_ext = out.join("..").join("external-lib");
+    std::fs::create_dir_all(&parent_ext).unwrap();
+    let src = PathBuf::from(env::var("COW_TEST_EXT_LIB").unwrap());
+    std::fs::copy(&src, parent_ext.join("libextlib.a")).unwrap();
+    println!("cargo:rerun-if-env-changed=COW_TEST_EXT_LIB");
+    println!("cargo:rustc-link-search=native={}", parent_ext.display());
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        rel_pkg.join("src/main.rs"),
+        "#[link(name = \"extlib\", kind = \"static\")]\nunsafe extern \"C\" { fn ext_val() -> i32; }\nfn main() { println!(\"{}\", unsafe { ext_val() }); }\n",
+    )
+    .unwrap();
+
+    let build_ext = |val: i32, out_a: &Path| {
+        let c = ext_dir.join("e.c");
+        let o = ext_dir.join("e.o");
+        fs::write(&c, format!("int ext_val(void) {{ return {val}; }}\n")).unwrap();
+        assert!(Command::new("cc").args(["-O2", "-c"]).arg(&c).arg("-o").arg(&o).status().unwrap().success());
+        let _ = fs::remove_file(out_a);
+        assert!(Command::new("ar").args(["crus"]).arg(out_a).arg(&o).status().unwrap().success());
+    };
+    let lib401 = ext_dir.join("lib401.a");
+    let lib402 = ext_dir.join("lib402.a");
+    build_ext(401, &lib401);
+    build_ext(402, &lib402);
+
+    let r_a = Command::new(bin())
+        .current_dir(&rel_pkg)
+        .args(["cargo", "build"])
+        .env("COW_WT_STORE_DIR", &store)
+        .env("COW_WT_VERBOSE", "1")
+        .env("COW_TEST_EXT_LIB", &lib401)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    let r_a_err = String::from_utf8_lossy(&r_a.stderr);
+    assert!(r_a.status.success(), "inline-link 401 failed: {r_a_err}");
+    assert!(
+        r_a_err.contains("skip inlinelink: unhashable external native link inputs"),
+        "parent-relative $OUT_DIR/../external-lib must bypass caching:\n{r_a_err}"
+    );
+    let o401 = Command::new(rel_pkg.join("target/debug/inlinelink")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o401.stdout).trim(), "401");
+
+    let _ = fs::remove_dir_all(rel_pkg.join("target/debug"));
+    let r_b = Command::new(bin())
+        .current_dir(&rel_pkg)
+        .args(["cargo", "build"])
+        .env("COW_WT_STORE_DIR", &store)
+        .env("COW_TEST_EXT_LIB", &lib402)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    assert!(r_b.status.success());
+    let o402 = Command::new(rel_pkg.join("target/debug/inlinelink")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o402.stdout).trim(), "402");
 }
 
 #[test]

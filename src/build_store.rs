@@ -26,8 +26,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hex_encode(&digest)
 }
 
-pub fn sha256_file_nofollow(path: &Path) -> io::Result<(String, u64)> {
-    let mut file = platform::open_file_nofollow(path)?;
+pub fn sha256_open_file(mut file: File) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut total = 0u64;
@@ -40,6 +39,11 @@ pub fn sha256_file_nofollow(path: &Path) -> io::Result<(String, u64)> {
         total += n as u64;
     }
     Ok((hex_encode(&hasher.finalize()), total))
+}
+
+pub fn sha256_file_nofollow(path: &Path) -> io::Result<(String, u64)> {
+    let file = platform::open_file_nofollow(path)?;
+    sha256_open_file(file)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -421,9 +425,14 @@ impl BuildStore {
         Some(buf)
     }
 
+    fn open_store_file_nofollow(&self, path: &Path) -> io::Result<File> {
+        let (parent, leaf) = platform::SafeParentDir::open_existing(&self.root, path)?;
+        parent.open_leaf_readonly(&leaf)
+    }
+
     pub fn load_deps_index(&self, base_key: &str) -> Option<BaseKeyDepsIndex> {
         let path = self.unit_deps_path(base_key).ok()?;
-        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let mut f = self.open_store_file_nofollow(&path).ok()?;
         let mut s = String::new();
         f.read_to_string(&mut s).ok()?;
         serde_json::from_str(&s).ok()
@@ -644,7 +653,10 @@ impl BuildStore {
                 continue;
             }
             blobs_checked += 1;
-            match sha256_file_nofollow(&p) {
+            match self
+                .open_store_file_nofollow(&p)
+                .and_then(sha256_open_file)
+            {
                 Ok((actual, sz)) if actual == name => {
                     valid_blobs.insert(actual, sz);
                 }
@@ -687,7 +699,8 @@ impl BuildStore {
             }
             if name.ends_with(".deps.json") {
                 manifests_checked += 1;
-                let ok = platform::open_file_nofollow(&p)
+                let ok = self
+                    .open_store_file_nofollow(&p)
                     .ok()
                     .and_then(|mut f| {
                         let mut s = String::new();
@@ -711,7 +724,7 @@ impl BuildStore {
                 continue;
             }
             manifests_checked += 1;
-            let parsed = platform::open_file_nofollow(&p).ok().and_then(|mut f| {
+            let parsed = self.open_store_file_nofollow(&p).ok().and_then(|mut f| {
                 let mut s = String::new();
                 f.read_to_string(&mut s).ok()?;
                 serde_json::from_str::<RustUnitManifest>(&s).ok()
@@ -755,7 +768,7 @@ impl BuildStore {
                 continue;
             }
             manifests_checked += 1;
-            let parsed = platform::open_file_nofollow(&p).ok().and_then(|mut f| {
+            let parsed = self.open_store_file_nofollow(&p).ok().and_then(|mut f| {
                 let mut s = String::new();
                 f.read_to_string(&mut s).ok()?;
                 serde_json::from_str::<NativeObjManifest>(&s).ok()
@@ -851,13 +864,11 @@ impl BuildStore {
                 continue;
             }
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            let parsed = platform::open_file_nofollow(&p)
-                .ok()
-                .and_then(|mut f| {
-                    let mut s = String::new();
-                    f.read_to_string(&mut s).ok()?;
-                    serde_json::from_str::<RustUnitManifest>(&s).ok()
-                });
+            let parsed = self.open_store_file_nofollow(&p).ok().and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s).ok()?;
+                serde_json::from_str::<RustUnitManifest>(&s).ok()
+            });
             let (base_key, blobs) = match parsed {
                 Some(m) => (
                     Some(m.base_key),
@@ -886,7 +897,8 @@ impl BuildStore {
                 continue;
             }
             let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            let blobs = platform::open_file_nofollow(&p)
+            let blobs = self
+                .open_store_file_nofollow(&p)
                 .ok()
                 .and_then(|mut f| {
                     let mut s = String::new();
