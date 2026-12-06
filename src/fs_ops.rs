@@ -2,8 +2,10 @@
 //! - `copy_ignored_caches`: parallel reflink cloning via `reflink-copy` + `rayon`
 //! - `dedupe_trees`: parallel in-place Linux kernel `FIDEDUPERANGE` deduplication via `rayon` + `sha2`
 
+use crate::platform;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -99,7 +101,13 @@ pub fn copy_ignored_caches(
         let s = src.join(rel);
         let d = dst.join(rel);
         if s.exists() && !d.exists() {
-            clone_tree_reflink(&s, &d, &files, &bytes)?;
+            if s.is_dir() && platform::try_clone_dir_fast(&s, &d)? {
+                let (fc, bc) = count_tree_stats(&d);
+                files.fetch_add(fc, Ordering::Relaxed);
+                bytes.fetch_add(bc, Ordering::Relaxed);
+            } else {
+                clone_tree_reflink(&s, &d, &files, &bytes)?;
+            }
             copied_dirs.push(rel.clone());
         }
     }
@@ -109,6 +117,231 @@ pub fn copy_ignored_caches(
         files_cloned: files.load(Ordering::Relaxed),
         bytes_cloned: bytes.load(Ordering::Relaxed),
     })
+}
+
+fn count_tree_stats(root: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuRootReport {
+    pub path: String,
+    pub files: u64,
+    pub logical_bytes: u64,
+    pub logical_mib: f64,
+    pub unique_physical_bytes: u64,
+    pub unique_physical_mib: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuReport {
+    pub extent_accounting: String,
+    pub files_scanned: u64,
+    pub logical_bytes: u64,
+    pub logical_mib: f64,
+    pub unique_physical_bytes: u64,
+    pub unique_physical_mib: f64,
+    pub shared_savings_bytes: u64,
+    pub shared_savings_mib: f64,
+    pub savings_pct: f64,
+    pub roots: Vec<DuRootReport>,
+}
+
+fn to_mib(bytes: u64) -> f64 {
+    (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
+}
+
+type ExtentList = Vec<(u64, u64, u64)>;
+type FileExtents = (PathBuf, u64, Option<ExtentList>);
+type RootExtents = (PathBuf, Vec<FileExtents>);
+
+/// Measure logical vs deduplicated physical disk usage across one or more trees, counting shared
+/// CoW extents (Linux `FIEMAP`, macOS `F_LOG2PHYS_EXT`) once across all scanned roots.
+pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no paths provided",
+        ));
+    }
+
+    let mut per_root_files: Vec<(PathBuf, Vec<(PathBuf, u64)>)> = Vec::new();
+    for root in roots {
+        if !root.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("path does not exist: {}", root.display()),
+            ));
+        }
+        let mut files = Vec::new();
+        let meta = fs::symlink_metadata(root)?;
+        if meta.is_file() {
+            files.push((root.clone(), meta.len()));
+        } else if meta.is_dir() {
+            let mut stack = vec![root.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else { continue };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                    if m.file_type().is_symlink() {
+                        continue;
+                    }
+                    if m.is_dir() {
+                        stack.push(p);
+                    } else if m.is_file() {
+                        files.push((p, m.len()));
+                    }
+                }
+            }
+        }
+        per_root_files.push((root.clone(), files));
+    }
+
+    // Query physical extents in parallel across all files.
+    let queried: Vec<RootExtents> = per_root_files
+        .into_iter()
+        .map(|(root, files)| {
+            let items = files
+                .into_par_iter()
+                .map(|(p, len)| {
+                    let exts = if len > 0 {
+                        platform::file_physical_extents(&p)
+                    } else {
+                        Some(Vec::new())
+                    };
+                    (p, len, exts)
+                })
+                .collect();
+            (root, items)
+        })
+        .collect();
+
+    let mut global_extents: HashSet<(u64, u64, u64)> = HashSet::new();
+    let mut global_logical = 0u64;
+    let mut global_unique = 0u64;
+    let mut total_files = 0u64;
+    let mut used_extents = false;
+    let mut used_fallback = false;
+    let mut root_reports = Vec::new();
+
+    for (root, items) in queried {
+        let mut r_logical = 0u64;
+        let mut r_unique = 0u64;
+        let mut r_extents: HashSet<(u64, u64, u64)> = HashSet::new();
+        let r_files = items.len() as u64;
+        total_files += r_files;
+
+        for (p, len, exts) in items {
+            r_logical = r_logical.saturating_add(len);
+            global_logical = global_logical.saturating_add(len);
+            match exts {
+                Some(list) => {
+                    if len > 0 {
+                        used_extents = true;
+                    }
+                    for key in list {
+                        if r_extents.insert(key) {
+                            r_unique = r_unique.saturating_add(key.2);
+                        }
+                        if global_extents.insert(key) {
+                            global_unique = global_unique.saturating_add(key.2);
+                        }
+                    }
+                }
+                None => {
+                    used_fallback = true;
+                    let fallback_bytes = fallback_allocated_bytes(&p, len);
+                    r_unique = r_unique.saturating_add(fallback_bytes);
+                    global_unique = global_unique.saturating_add(fallback_bytes);
+                }
+            }
+        }
+
+        root_reports.push(DuRootReport {
+            path: root.to_string_lossy().into_owned(),
+            files: r_files,
+            logical_bytes: r_logical,
+            logical_mib: to_mib(r_logical),
+            unique_physical_bytes: r_unique,
+            unique_physical_mib: to_mib(r_unique),
+        });
+    }
+
+    // Clamp physical accounting to logical when block rounding pushes single-file physical > logical
+    // for savings calculation only; report raw unique_physical_bytes truthfully.
+    let shared_savings = global_logical.saturating_sub(global_unique);
+    let savings_pct = if global_logical > 0 {
+        ((shared_savings as f64 / global_logical as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let mode = match (used_extents, used_fallback) {
+        (true, false) => {
+            #[cfg(target_os = "linux")]
+            {
+                "fiemap"
+            }
+            #[cfg(target_os = "macos")]
+            {
+                "f_log2phys_ext"
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                "extents"
+            }
+        }
+        (true, true) => "mixed_extents_and_fallback",
+        (false, _) => "logical_fallback",
+    };
+
+    Ok(DuReport {
+        extent_accounting: mode.to_string(),
+        files_scanned: total_files,
+        logical_bytes: global_logical,
+        logical_mib: to_mib(global_logical),
+        unique_physical_bytes: global_unique,
+        unique_physical_mib: to_mib(global_unique),
+        shared_savings_bytes: shared_savings,
+        shared_savings_mib: to_mib(shared_savings),
+        savings_pct,
+        roots: root_reports,
+    })
+}
+
+fn fallback_allocated_bytes(path: &Path, logical_len: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .map(|m| m.blocks().saturating_mul(512))
+            .unwrap_or(logical_len)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        logical_len
+    }
 }
 
 #[derive(Debug, Serialize)]

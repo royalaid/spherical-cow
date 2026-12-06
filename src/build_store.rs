@@ -1,0 +1,963 @@
+//! Content-addressed, CoW-backed build artifact store for `cow-wt`:
+//! - Same-volume placement via `platform::cache_root_for_target` (Btrfs / APFS / ReFS)
+//! - SHA-256 content-addressed blobs cloned in/out via `platform::cow_clone_file`
+//! - Owner-only permissions (`0700`/`0600`), `O_NOFOLLOW` reads, atomic temp-file renames
+//! - Integrity verification (`verify`) with quarantine and LRU byte-budget garbage collection (`gc`)
+
+use crate::platform;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_GC_MAX_AGE_DAYS: u64 = 30;
+
+/// Strict lowercase 64-hex SHA-256 validation so no store key can traverse paths.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex_encode(&digest)
+}
+
+pub fn sha256_file_nofollow(path: &Path) -> io::Result<(String, u64)> {
+    let mut file = platform::open_file_nofollow(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex_encode(&hasher.finalize()), total))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Parse human size strings like `500M`, `4G`, `2GiB`, `1024K`, or raw byte counts.
+pub fn parse_size_bytes(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return Err("empty size".to_string());
+    }
+    let (num_str, mult): (&str, u64) = if let Some(n) = s.strip_suffix("TIB").or_else(|| s.strip_suffix("TB")).or_else(|| s.strip_suffix('T')) {
+        (n, 1024u64 * 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("GIB").or_else(|| s.strip_suffix("GB")).or_else(|| s.strip_suffix('G')) {
+        (n, 1024u64 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("MIB").or_else(|| s.strip_suffix("MB")).or_else(|| s.strip_suffix('M')) {
+        (n, 1024u64 * 1024)
+    } else if let Some(n) = s.strip_suffix("KIB").or_else(|| s.strip_suffix("KB")).or_else(|| s.strip_suffix('K')) {
+        (n, 1024u64)
+    } else if let Some(n) = s.strip_suffix('B') {
+        (n, 1)
+    } else {
+        (s.as_str(), 1)
+    };
+    let val: f64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size value: {raw}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("invalid size value: {raw}"));
+    }
+    Ok((val * mult as f64) as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildStore {
+    root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredOutput {
+    /// Relative path inside the target output directory (e.g. `libfoo-abc123.rlib`).
+    pub rel_path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub executable: bool,
+    #[serde(default)]
+    pub is_dep_info: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RustUnitManifest {
+    pub version: u32,
+    pub base_key: String,
+    pub input_hash: String,
+    pub crate_name: String,
+    pub relocated_workspace: bool,
+    pub created_unix: u64,
+    pub outputs: Vec<StoredOutput>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepSetRecord {
+    /// Normalized paths (workspace root replaced by `/cow-workspace` when relocated).
+    pub files: Vec<String>,
+    /// Environment variable names observed in `# env-dep:`.
+    pub env_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BaseKeyDepsIndex {
+    pub version: u32,
+    pub dep_sets: Vec<DepSetRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeObjManifest {
+    pub version: u32,
+    pub key: String,
+    pub blob_sha256: String,
+    pub size: u64,
+    pub created_unix: u64,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StoreStats {
+    pub root: String,
+    pub backend: String,
+    pub rust_units: u64,
+    pub native_objects: u64,
+    pub blobs: u64,
+    pub total_logical_bytes: u64,
+    pub total_logical_mib: f64,
+    pub quarantine_entries: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifyReport {
+    pub root: String,
+    pub dry_run: bool,
+    pub blobs_checked: u64,
+    pub manifests_checked: u64,
+    pub issues_found: u64,
+    pub quarantined: u64,
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GcReport {
+    pub root: String,
+    pub dry_run: bool,
+    pub max_age_days: u64,
+    pub max_size_bytes: Option<u64>,
+    pub manifests_removed: u64,
+    pub blobs_removed: u64,
+    pub quarantine_removed: u64,
+    pub bytes_freed: u64,
+    pub bytes_remaining: u64,
+}
+
+impl BuildStore {
+    /// Resolve the same-volume build store root for `target_hint` (or `COW_WT_STORE_DIR` if set).
+    pub fn open(target_hint: Option<&Path>) -> Self {
+        let root = if let Ok(v) = env::var("COW_WT_STORE_DIR") {
+            if !v.trim().is_empty() {
+                PathBuf::from(v)
+            } else {
+                platform::cache_root_for_target(target_hint)
+                    .join("build-store")
+                    .join("v1")
+            }
+        } else {
+            platform::cache_root_for_target(target_hint)
+                .join("build-store")
+                .join("v1")
+        };
+        Self { root }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+
+    pub fn units_dir(&self) -> PathBuf {
+        self.root.join("units")
+    }
+
+    pub fn native_dir(&self) -> PathBuf {
+        self.root.join("native")
+    }
+
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.root.join("quarantine")
+    }
+
+    pub fn native_wrappers_dir(&self) -> PathBuf {
+        self.root.join("native-wrappers")
+    }
+
+    pub fn ensure_layout(&self) -> io::Result<()> {
+        platform::create_private_dir_all(&self.root)?;
+        platform::create_private_dir_all(&self.blobs_dir())?;
+        platform::create_private_dir_all(&self.units_dir())?;
+        platform::create_private_dir_all(&self.native_dir())?;
+        platform::create_private_dir_all(&self.quarantine_dir())?;
+        Ok(())
+    }
+
+    pub fn blob_path(&self, sha: &str) -> io::Result<PathBuf> {
+        if !is_valid_sha256_hex(sha) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid blob hash: {sha}"),
+            ));
+        }
+        Ok(self.blobs_dir().join(&sha[..2]).join(sha))
+    }
+
+    pub fn unit_deps_path(&self, base_key: &str) -> io::Result<PathBuf> {
+        if !is_valid_sha256_hex(base_key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid base key",
+            ));
+        }
+        Ok(self
+            .units_dir()
+            .join(&base_key[..2])
+            .join(format!("{base_key}.deps.json")))
+    }
+
+    pub fn unit_manifest_path(&self, base_key: &str, input_hash: &str) -> io::Result<PathBuf> {
+        if !is_valid_sha256_hex(base_key) || !is_valid_sha256_hex(input_hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid unit key",
+            ));
+        }
+        Ok(self
+            .units_dir()
+            .join(&base_key[..2])
+            .join(format!("{base_key}-{input_hash}.json")))
+    }
+
+    pub fn native_manifest_path(&self, key: &str) -> io::Result<PathBuf> {
+        if !is_valid_sha256_hex(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid native key",
+            ));
+        }
+        Ok(self
+            .native_dir()
+            .join(&key[..2])
+            .join(format!("{key}.json")))
+    }
+
+    /// Write bytes atomically into `dst` with `0600` permissions on Unix.
+    pub fn write_atomic_private(&self, dst: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = dst.parent() {
+            platform::create_private_dir_all(parent)?;
+        }
+        let tmp = dst.with_file_name(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(bytes)?;
+            f.flush()?;
+        }
+        platform::set_private_file_perms(&tmp, false);
+        if let Err(e) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Ingest a file into the content-addressed blob store using CoW cloning when same-volume.
+    /// Returns `(sha256, size)`.
+    pub fn put_blob_from_file(&self, src: &Path) -> io::Result<(String, u64)> {
+        let (sha, size) = sha256_file_nofollow(src)?;
+        let dst = self.blob_path(&sha)?;
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if meta.is_file() && !meta.file_type().is_symlink() && meta.len() == size {
+                platform::touch_mtime_now(&dst);
+                return Ok((sha, size));
+            }
+        }
+        if let Some(parent) = dst.parent() {
+            platform::create_private_dir_all(parent)?;
+        }
+        let tmp = dst.with_file_name(format!(
+            ".blob-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        if let Err(e) = platform::cow_clone_file(src, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        platform::set_private_file_perms(&tmp, false);
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        } else {
+            platform::touch_mtime_now(&dst);
+        }
+        Ok((sha, size))
+    }
+
+    /// Verify a blob in the store (`O_NOFOLLOW`, exact size + SHA-256) and CoW-clone it atomically
+    /// to `dst`. Returns `Ok(true)` on verified restore, `Ok(false)` on miss/corruption (never
+    /// exposes damaged bytes at `dst`).
+    pub fn restore_blob_to_file(
+        &self,
+        sha: &str,
+        expected_size: u64,
+        dst: &Path,
+        executable: bool,
+    ) -> io::Result<bool> {
+        let Ok(blob) = self.blob_path(sha) else {
+            return Ok(false);
+        };
+        let Ok((actual_sha, actual_size)) = sha256_file_nofollow(&blob) else {
+            return Ok(false);
+        };
+        if actual_sha != sha || actual_size != expected_size {
+            if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
+                let _ = self.quarantine_path(&blob);
+            }
+            return Ok(false);
+        }
+        platform::touch_mtime_now(&blob);
+
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = dst.with_file_name(format!(
+            ".cow-restore-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        if platform::cow_clone_file(&blob, &tmp).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+
+        if fs::rename(&tmp, dst).is_err() {
+            // Windows rename fails if dst exists; remove and retry.
+            let _ = fs::remove_file(dst);
+            if fs::rename(&tmp, dst).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn read_blob_verified(&self, sha: &str, expected_size: u64) -> Option<Vec<u8>> {
+        let blob = self.blob_path(sha).ok()?;
+        let mut f = platform::open_file_nofollow(&blob).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 != expected_size || sha256_bytes(&buf) != sha {
+            if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
+                let _ = self.quarantine_path(&blob);
+            }
+            return None;
+        }
+        platform::touch_mtime_now(&blob);
+        Some(buf)
+    }
+
+    pub fn load_deps_index(&self, base_key: &str) -> Option<BaseKeyDepsIndex> {
+        let path = self.unit_deps_path(base_key).ok()?;
+        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    pub fn save_deps_index(&self, base_key: &str, dep_set: DepSetRecord) -> io::Result<()> {
+        let path = self.unit_deps_path(base_key)?;
+        let mut idx = self.load_deps_index(base_key).unwrap_or(BaseKeyDepsIndex {
+            version: 1,
+            dep_sets: Vec::new(),
+        });
+        // Keep up to 8 distinct dep-sets per base_key so branch switches stay warm.
+        idx.dep_sets
+            .retain(|d| !(d.files == dep_set.files && d.env_vars == dep_set.env_vars));
+        idx.dep_sets.insert(0, dep_set);
+        idx.dep_sets.truncate(8);
+        idx.version = 1;
+        let bytes = serde_json::to_vec(&idx).map_err(io::Error::other)?;
+        self.write_atomic_private(&path, &bytes)
+    }
+
+    pub fn load_unit_manifest(
+        &self,
+        base_key: &str,
+        input_hash: &str,
+    ) -> Option<RustUnitManifest> {
+        let path = self.unit_manifest_path(base_key, input_hash).ok()?;
+        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        let m: RustUnitManifest = serde_json::from_str(&s).ok()?;
+        if m.version != 1 || m.base_key != base_key || m.input_hash != input_hash {
+            return None;
+        }
+        platform::touch_mtime_now(&path);
+        Some(m)
+    }
+
+    pub fn save_unit_manifest(&self, manifest: &RustUnitManifest) -> io::Result<()> {
+        let path = self.unit_manifest_path(&manifest.base_key, &manifest.input_hash)?;
+        let bytes = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+        self.write_atomic_private(&path, &bytes)
+    }
+
+    pub fn load_native_manifest(&self, key: &str) -> Option<NativeObjManifest> {
+        let path = self.native_manifest_path(key).ok()?;
+        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).ok()?;
+        let m: NativeObjManifest = serde_json::from_str(&s).ok()?;
+        if m.version != 1 || m.key != key || !is_valid_sha256_hex(&m.blob_sha256) {
+            return None;
+        }
+        platform::touch_mtime_now(&path);
+        Some(m)
+    }
+
+    pub fn save_native_manifest(&self, manifest: &NativeObjManifest) -> io::Result<()> {
+        let path = self.native_manifest_path(&manifest.key)?;
+        let bytes = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+        self.write_atomic_private(&path, &bytes)
+    }
+
+    fn quarantine_path(&self, path: &Path) -> io::Result<()> {
+        platform::create_private_dir_all(&self.quarantine_dir())?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stray");
+        let dst = self.quarantine_dir().join(format!(
+            "{}-{}-{}",
+            now_unix_secs(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8],
+            name
+        ));
+        if fs::rename(path, &dst).is_err() {
+            platform::remove_subvol_or_tree(path);
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> StoreStats {
+        let mut rust_units = 0u64;
+        let mut native_objects = 0u64;
+        let mut blobs = 0u64;
+        let mut total_bytes = 0u64;
+        let mut quarantine_entries = 0u64;
+
+        for p in walk_files(&self.blobs_dir()) {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_file() {
+                    blobs += 1;
+                    total_bytes += m.len();
+                }
+            }
+        }
+        for p in walk_files(&self.units_dir()) {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_file() {
+                    total_bytes += m.len();
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if name.ends_with(".json") && !name.ends_with(".deps.json") {
+                            rust_units += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for p in walk_files(&self.native_dir()) {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if m.is_file() {
+                    total_bytes += m.len();
+                    if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                        native_objects += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = fs::read_dir(self.quarantine_dir()) {
+            quarantine_entries = rd.flatten().count() as u64;
+        }
+
+        StoreStats {
+            root: self.root.to_string_lossy().into_owned(),
+            backend: platform::backend_kind(&self.root).as_str().to_string(),
+            rust_units,
+            native_objects,
+            blobs,
+            total_logical_bytes: total_bytes,
+            total_logical_mib: (total_bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
+            quarantine_entries,
+        }
+    }
+
+    /// Rehash every blob and validate every manifest; move damaged/stray/symlinked items to
+    /// `quarantine/` unless `dry_run` is true.
+    pub fn verify(&self, dry_run: bool) -> io::Result<VerifyReport> {
+        let mut blobs_checked = 0u64;
+        let mut manifests_checked = 0u64;
+        let mut issues = Vec::new();
+        let mut quarantined = 0u64;
+        let mut valid_blobs: HashMap<String, u64> = HashMap::new();
+
+        // 1. Verify blobs
+        for p in walk_entries(&self.blobs_dir()) {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(".blob-") || name.starts_with(".tmp-") {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                issues.push(format!("symlink in blobs: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                let is_shard = p.parent() == Some(self.blobs_dir().as_path())
+                    && name.len() == 2
+                    && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                if !is_shard {
+                    issues.push(format!("stray dir in blobs: {}", p.display()));
+                    if !dry_run && self.quarantine_path(&p).is_ok() {
+                        quarantined += 1;
+                    }
+                }
+                continue;
+            }
+            if !is_valid_sha256_hex(name) {
+                issues.push(format!("stray file in blobs: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            }
+            blobs_checked += 1;
+            match sha256_file_nofollow(&p) {
+                Ok((actual, sz)) if actual == name => {
+                    valid_blobs.insert(actual, sz);
+                }
+                Ok((actual, _)) => {
+                    issues.push(format!(
+                        "corrupt blob {}: hash mismatch (got {actual})",
+                        p.display()
+                    ));
+                    if !dry_run && self.quarantine_path(&p).is_ok() {
+                        quarantined += 1;
+                    }
+                }
+                Err(e) => {
+                    issues.push(format!("unreadable blob {}: {e}", p.display()));
+                    if !dry_run && self.quarantine_path(&p).is_ok() {
+                        quarantined += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Verify Rust unit manifests
+        for p in walk_entries(&self.units_dir()) {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(".tmp-") {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                issues.push(format!("symlink in units: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                continue;
+            }
+            if name.ends_with(".deps.json") {
+                manifests_checked += 1;
+                let ok = platform::open_file_nofollow(&p)
+                    .ok()
+                    .and_then(|mut f| {
+                        let mut s = String::new();
+                        f.read_to_string(&mut s).ok()?;
+                        serde_json::from_str::<BaseKeyDepsIndex>(&s).ok()
+                    })
+                    .is_some();
+                if !ok {
+                    issues.push(format!("corrupt deps index: {}", p.display()));
+                    if !dry_run && self.quarantine_path(&p).is_ok() {
+                        quarantined += 1;
+                    }
+                }
+                continue;
+            }
+            if !name.ends_with(".json") {
+                issues.push(format!("stray file in units: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            }
+            manifests_checked += 1;
+            let parsed = platform::open_file_nofollow(&p).ok().and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s).ok()?;
+                serde_json::from_str::<RustUnitManifest>(&s).ok()
+            });
+            let Some(m) = parsed else {
+                issues.push(format!("corrupt unit manifest: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            };
+            let missing_blob = m
+                .outputs
+                .iter()
+                .any(|o| valid_blobs.get(&o.sha256).copied() != Some(o.size));
+            if missing_blob {
+                issues.push(format!(
+                    "unit manifest references missing/corrupt blob: {}",
+                    p.display()
+                ));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+            }
+        }
+
+        // 3. Verify native C/C++ manifests
+        for p in walk_entries(&self.native_dir()) {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(".tmp-") || meta.is_dir() {
+                continue;
+            }
+            if meta.file_type().is_symlink() || !name.ends_with(".json") {
+                issues.push(format!("invalid entry in native: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+                continue;
+            }
+            manifests_checked += 1;
+            let parsed = platform::open_file_nofollow(&p).ok().and_then(|mut f| {
+                let mut s = String::new();
+                f.read_to_string(&mut s).ok()?;
+                serde_json::from_str::<NativeObjManifest>(&s).ok()
+            });
+            let valid = parsed.is_some_and(|m| valid_blobs.get(&m.blob_sha256).copied() == Some(m.size));
+            if !valid {
+                issues.push(format!("invalid native manifest: {}", p.display()));
+                if !dry_run && self.quarantine_path(&p).is_ok() {
+                    quarantined += 1;
+                }
+            }
+        }
+
+        let issues_found = issues.len() as u64;
+        Ok(VerifyReport {
+            root: self.root.to_string_lossy().into_owned(),
+            dry_run,
+            blobs_checked,
+            manifests_checked,
+            issues_found,
+            quarantined,
+            details: issues,
+        })
+    }
+
+    /// Garbage-collect manifests older than `max_age_days`, then LRU-evict manifests if total
+    /// referenced blob bytes exceed `max_size_bytes`, then delete unreferenced blobs and aged
+    /// quarantine files.
+    pub fn gc(
+        &self,
+        max_age_days: u64,
+        max_size_bytes: Option<u64>,
+        dry_run: bool,
+    ) -> io::Result<GcReport> {
+        let cutoff = SystemTime::now()
+            .checked_sub(Duration::from_secs(max_age_days.saturating_mul(86400)))
+            .unwrap_or(UNIX_EPOCH);
+
+        struct ManifestEntry {
+            path: PathBuf,
+            mtime: SystemTime,
+            blobs: Vec<(String, u64)>,
+            manifest_size: u64,
+        }
+
+        let mut entries: Vec<ManifestEntry> = Vec::new();
+        for p in walk_files(&self.units_dir()) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".json") || name.ends_with(".deps.json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let blobs = platform::open_file_nofollow(&p)
+                .ok()
+                .and_then(|mut f| {
+                    let mut s = String::new();
+                    f.read_to_string(&mut s).ok()?;
+                    let m: RustUnitManifest = serde_json::from_str(&s).ok()?;
+                    Some(m.outputs.into_iter().map(|o| (o.sha256, o.size)).collect())
+                })
+                .unwrap_or_default();
+            entries.push(ManifestEntry {
+                path: p,
+                mtime,
+                blobs,
+                manifest_size: meta.len(),
+            });
+        }
+        for p in walk_files(&self.native_dir()) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let blobs = platform::open_file_nofollow(&p)
+                .ok()
+                .and_then(|mut f| {
+                    let mut s = String::new();
+                    f.read_to_string(&mut s).ok()?;
+                    let m: NativeObjManifest = serde_json::from_str(&s).ok()?;
+                    Some(vec![(m.blob_sha256, m.size)])
+                })
+                .unwrap_or_default();
+            entries.push(ManifestEntry {
+                path: p,
+                mtime,
+                blobs,
+                manifest_size: meta.len(),
+            });
+        }
+
+        // Sort oldest-first for age and LRU eviction.
+        entries.sort_by_key(|e| e.mtime);
+
+        let mut manifests_removed = 0u64;
+        let mut bytes_freed = 0u64;
+        let mut kept: Vec<ManifestEntry> = Vec::new();
+
+        for entry in entries {
+            if entry.mtime < cutoff {
+                manifests_removed += 1;
+                bytes_freed += entry.manifest_size;
+                if !dry_run {
+                    let _ = fs::remove_file(&entry.path);
+                }
+            } else {
+                kept.push(entry);
+            }
+        }
+
+        // Enforce optional max_size_bytes via LRU eviction of oldest remaining manifests.
+        if let Some(limit) = max_size_bytes {
+            let mut blob_refcount: HashMap<String, (usize, u64)> = HashMap::new();
+            let mut active_bytes = 0u64;
+            for e in &kept {
+                active_bytes += e.manifest_size;
+                for (sha, sz) in &e.blobs {
+                    let rc = blob_refcount.entry(sha.clone()).or_insert((0, *sz));
+                    if rc.0 == 0 {
+                        active_bytes += *sz;
+                    }
+                    rc.0 += 1;
+                }
+            }
+
+            let mut evict_idx = 0usize;
+            while active_bytes > limit && evict_idx < kept.len() {
+                let e = &kept[evict_idx];
+                manifests_removed += 1;
+                bytes_freed += e.manifest_size;
+                active_bytes = active_bytes.saturating_sub(e.manifest_size);
+                for (sha, sz) in &e.blobs {
+                    if let Some(rc) = blob_refcount.get_mut(sha) {
+                        rc.0 = rc.0.saturating_sub(1);
+                        if rc.0 == 0 {
+                            active_bytes = active_bytes.saturating_sub(*sz);
+                        }
+                    }
+                }
+                if !dry_run {
+                    let _ = fs::remove_file(&e.path);
+                }
+                evict_idx += 1;
+            }
+            kept.drain(0..evict_idx);
+        }
+
+        // Collect all blobs referenced by surviving manifests.
+        let mut referenced_blobs: HashSet<String> = HashSet::new();
+        for e in &kept {
+            for (sha, _) in &e.blobs {
+                referenced_blobs.insert(sha.clone());
+            }
+        }
+
+        // Sweep unreferenced blobs.
+        let mut blobs_removed = 0u64;
+        let mut bytes_remaining = 0u64;
+        for e in &kept {
+            bytes_remaining += e.manifest_size;
+        }
+        for p in walk_files(&self.blobs_dir()) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !is_valid_sha256_hex(name) {
+                continue;
+            }
+            let sz = fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if !referenced_blobs.contains(name) {
+                blobs_removed += 1;
+                bytes_freed += sz;
+                if !dry_run {
+                    let _ = fs::remove_file(&p);
+                }
+            } else {
+                bytes_remaining += sz;
+            }
+        }
+
+        // Sweep aged quarantine items.
+        let mut quarantine_removed = 0u64;
+        if let Ok(rd) = fs::read_dir(self.quarantine_dir()) {
+            for item in rd.flatten() {
+                let p = item.path();
+                let mtime = fs::symlink_metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                if mtime < cutoff {
+                    let sz = fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    quarantine_removed += 1;
+                    bytes_freed += sz;
+                    if !dry_run {
+                        platform::remove_subvol_or_tree(&p);
+                    }
+                }
+            }
+        }
+
+        Ok(GcReport {
+            root: self.root.to_string_lossy().into_owned(),
+            dry_run,
+            max_age_days,
+            max_size_bytes,
+            manifests_removed,
+            blobs_removed,
+            quarantine_removed,
+            bytes_freed,
+            bytes_remaining,
+        })
+    }
+}
+
+fn walk_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !root.exists() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn walk_entries(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !root.exists() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            out.push(p.clone());
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}

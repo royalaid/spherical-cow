@@ -1,6 +1,6 @@
 # Spherical Cow
 
-Copy-on-write (CoW) Git worktree CLI (`cow-wt`) in Rust for **Linux Btrfs**, **macOS APFS**, and **Windows ReFS 3.14+**, with built-in entrypoints for [T3 Code](https://github.com/pingdotgg/t3code)'s `t3.json` `worktreeLayout` (`create` / `remove`).
+Copy-on-write (CoW) Git worktree CLI (`cow-wt`) and CoW-backed Cargo build store in Rust for **Linux Btrfs**, **macOS APFS**, and **Windows ReFS 3.14+**, with built-in entrypoints for [T3 Code](https://github.com/pingdotgg/t3code)'s `t3.json` `worktreeLayout` (`create` / `remove`).
 
 > **Note: this is a one-off personal tool.**
 >
@@ -59,14 +59,42 @@ cow-wt warm /path/to/repo1 /path/to/repo2
 cow-wt add /path/to/repo /path/to/new-worktree --branch feat/example --ref origin/main
 
 # CoW-clone ignored build caches (node_modules, target, .next, .turbo, etc.)
+# Uses single-syscall APFS clonefile(2) on macOS directories and parallel reflink-copy elsewhere
 cow-wt copy-ignored /path/to/main-checkout /path/to/new-worktree
+
+# Run stock Cargo (LLVM rustc) with cow-wt's CoW content-addressed build store + C/C++ object cache
+cow-wt cargo build --release
+cow-wt cargo check
+cow-wt cargo test
+
+# Or opt in directly through Cargo's RUSTC_WRAPPER
+RUSTC_WRAPPER=cow-wt cargo build
+
+# Inspect logical vs deduplicated physical disk usage across worktrees and caches (CoW-aware)
+cow-wt du /path/to/wt1 /path/to/wt2
+
+# Inspect, verify/quarantine, or LRU garbage-collect the build store
+cow-wt store status
+cow-wt store verify [--dry-run]
+cow-wt store gc --max-age-days 30 --max-size 4G
 
 # Linux Btrfs only: deduplicate existing worktrees in-place via kernel FIDEDUPERANGE
 cow-wt dedupe /path/to/worktrees
 
-# Prune old seeds and pool slots
+# Prune old seeds, pool slots, and aged build store entries
 cow-wt prune --all
 ```
+
+### CoW-backed Cargo build store (`cow-wt cargo` / `RUSTC_WRAPPER=cow-wt`)
+
+Inspired by [Forge](https://github.com/0xtlt/forge)'s build store, `cow-wt` wraps stock `rustc` / `clippy-driver` (keeping LLVM codegen, `rust-toolchain.toml`, and Windows MSVC support intact) and shares compiled units across git worktrees through a same-volume content-addressed store under `<cache-root>/build-store/v1`:
+
+- **True CoW on all 3 filesystems:** blobs are cloned in and out via APFS `clonefile(2)`, Linux Btrfs/XFS `FICLONE`, or Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, placed automatically on the target worktree's volume.
+- **Workspace & `OUT_DIR` path relocation:** normalizes workspace roots to `/cow-workspace` via `--remap-path-prefix`, rewrites `.d` dep-info and Cargo JSON diagnostics on hit, and skips cross-checkout sharing if a crate reads `env!("CARGO_MANIFEST_DIR")` or embeds the checkout path in its output.
+- **First-build dev caching:** strips `-C incremental` only on the first build into a fresh `target/` directory so new worktrees hit/populate the store immediately while subsequent edits keep normal Cargo incremental builds.
+- **`check` / `clippy` caching:** caches metadata-only `.rmeta` units and replays compiler warnings verbatim on hit.
+- **Built-in C/C++ object cache (Unix):** intercepts `cc`/`c++`/`clang`/`clang++`/`gcc`/`g++` single-TU compiles in build scripts (deferring to `ccache` when installed), keyed by compiler identity + flags + `-E -P` preprocessed source.
+- **Hardening & maintenance:** `0700`/`0600` permissions, `O_NOFOLLOW` reads, SHA-256 verification before restore, `cow-wt store verify` (quarantines corrupt/stray files and exits 1), and `cow-wt store gc` (age + `--max-size` LRU eviction).
 
 ### T3 Code `t3.json` `worktreeLayout`
 
@@ -90,6 +118,12 @@ cow-wt prune --all
 | `GIT_COW_MIN_FILES` | `500` | Minimum tracked file count before caching a repo (`warm --force` ignores this) |
 | `GIT_COW_IGNORE_INDEX_HOOK` | unset | Set to `1` to bypass the `post-index-change` hook safety skip |
 | `GIT_COW_REAL_GIT` | Auto-detected | Explicit path to the real `git` binary |
+| `COW_WT_STORE_DIR` | `<cache-root>/build-store/v1` | Override the CoW build store directory |
+| `COW_WT_STORE` | `1` | Set to `0` to bypass the `RUSTC_WRAPPER` store |
+| `COW_WT_RELOCATE_WORKSPACE` | `1` | Set to `0` to disable `--remap-path-prefix` workspace relocation |
+| `COW_WT_NATIVE_CACHE` | auto | `0` disables the C/C++ object cache; `1` forces built-in cache over `ccache` |
+| `COW_WT_STORE_VERIFY` | unset | Set to `1` to quarantine corrupt blobs immediately on restore |
+| `COW_WT_VERBOSE` | unset | Set to `1` for store skip diagnostics on stderr |
 
 ## Things you will probably want to tweak in your fork
 

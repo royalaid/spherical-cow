@@ -437,6 +437,90 @@ mod linux {
             .unwrap_or(false)
     }
 
+    /// Linux `FS_IOC_FIEMAP` ioctl (`_IOWR('f', 11, struct fiemap)` = `0xc020660b`).
+    /// Returns deduplicable `(dev, extent_id, length)` tuples for physical disk accounting.
+    pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+        use std::os::unix::fs::MetadataExt;
+
+        const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
+        const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+        const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+        const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
+        const BATCH: usize = 64;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct FiemapExtent {
+            fe_logical: u64,
+            fe_physical: u64,
+            fe_length: u64,
+            fe_reserved64: [u64; 2],
+            fe_flags: u32,
+            fe_reserved: [u32; 3],
+        }
+
+        #[repr(C)]
+        struct FiemapReq {
+            fm_start: u64,
+            fm_length: u64,
+            fm_flags: u32,
+            fm_mapped_extents: u32,
+            fm_extent_count: u32,
+            fm_reserved: u32,
+            fm_extents: [FiemapExtent; BATCH],
+        }
+
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Some(Vec::new());
+        }
+        let dev = meta.dev();
+        let ino = meta.ino();
+
+        let mut out = Vec::new();
+        let mut start = 0u64;
+        loop {
+            let mut req = FiemapReq {
+                fm_start: start,
+                fm_length: u64::MAX.saturating_sub(start),
+                fm_flags: 0,
+                fm_mapped_extents: 0,
+                fm_extent_count: BATCH as u32,
+                fm_reserved: 0,
+                fm_extents: [FiemapExtent::default(); BATCH],
+            };
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut req) };
+            if rc != 0 {
+                return None;
+            }
+            let count = (req.fm_mapped_extents as usize).min(BATCH);
+            if count == 0 {
+                break;
+            }
+            let mut saw_last = false;
+            for ext in &req.fm_extents[..count] {
+                if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
+                    saw_last = true;
+                }
+                if (ext.fe_flags & FIEMAP_EXTENT_UNKNOWN) != 0 {
+                    // Delayed allocation not yet assigned a physical block: treat as inode-private.
+                    out.push((dev, (1u64 << 63) | ino, ext.fe_length));
+                } else if (ext.fe_flags & FIEMAP_EXTENT_DATA_INLINE) != 0 || ext.fe_physical == 0 {
+                    out.push((dev, (1u64 << 63) | ino, ext.fe_length));
+                } else {
+                    out.push((dev, ext.fe_physical, ext.fe_length));
+                }
+                start = ext.fe_logical.saturating_add(ext.fe_length);
+            }
+            if saw_last || start >= file_len {
+                break;
+            }
+        }
+        Some(out)
+    }
+
     /// Linux `FIDEDUPERANGE` ioctl (`_IOWR(0x94, 54, struct file_dedupe_range)`).
     pub fn dedupe_file_pair(src: &Path, dst: &Path, file_len: u64) -> io::Result<u64> {
         const FIDEDUPERANGE: libc::c_ulong = 0xc018_9436;
@@ -566,7 +650,7 @@ mod macos {
         }
     }
 
-    /// In-kernel APFS directory clone via `clonefile(2)`.
+    /// In-kernel APFS directory or file clone via `clonefile(2)`.
     pub fn clone_dir_apfs(src: &Path, dst: &Path) -> io::Result<()> {
         let cs = c_path(src)?;
         let cd = c_path(dst)?;
@@ -576,6 +660,47 @@ mod macos {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` so shared `clonefile` blocks
+    /// are counted once.
+    pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+        use std::os::unix::io::AsRawFd;
+
+        #[repr(C)]
+        struct Log2Phys {
+            l2p_flags: u32,
+            l2p_contigbytes: i64,
+            l2p_devoffset: i64,
+        }
+
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Some(Vec::new());
+        }
+        let dev = meta.dev();
+        let mut out = Vec::new();
+        let mut offset = 0i64;
+        let len_i64 = i64::try_from(file_len).ok()?;
+        while offset < len_i64 {
+            let mut l2p = Log2Phys {
+                l2p_flags: 0,
+                l2p_contigbytes: len_i64 - offset,
+                l2p_devoffset: offset,
+            };
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &mut l2p) };
+            if rc != 0 || l2p.l2p_contigbytes <= 0 {
+                return None;
+            }
+            let contig = l2p.l2p_contigbytes as u64;
+            if l2p.l2p_devoffset >= 0 {
+                out.push((dev, l2p.l2p_devoffset as u64, contig));
+            }
+            offset = offset.saturating_add(l2p.l2p_contigbytes);
+        }
+        Some(out)
     }
 }
 
@@ -924,5 +1049,133 @@ pub fn discard_atomic(path: &Path) {
         remove_subvol_or_tree(&trashed);
     } else {
         remove_subvol_or_tree(path);
+    }
+}
+
+/// Try a single-syscall whole-directory CoW clone (macOS APFS `clonefile(2)`).
+/// Returns `Ok(true)` when the whole directory was cloned in-kernel, or `Ok(false)` when the
+/// caller should fall back to recursive per-file cloning.
+pub fn try_clone_dir_fast(src: &Path, dst: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+            if macos::same_apfs_volume(src, parent) && macos::clone_dir_apfs(src, dst).is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        Ok(false)
+    }
+}
+
+/// CoW-clone a single regular file using the fastest native primitive (APFS `clonefile`,
+/// Btrfs/XFS `FICLONE`, Windows ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), falling back to
+/// `fs::copy` across volumes or unsupported filesystems.
+/// Returns `Ok(true)` if cloned copy-on-write, `Ok(false)` if copied.
+pub fn cow_clone_file(src: &Path, dst: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        if macos::clone_dir_apfs(src, dst).is_ok() {
+            return Ok(true);
+        }
+        let _ = fs::remove_file(dst);
+        fs::copy(src, dst)?;
+        Ok(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if reflink_copy::reflink(src, dst).is_ok() {
+            return Ok(true);
+        }
+        let _ = fs::remove_file(dst);
+        fs::copy(src, dst)?;
+        Ok(false)
+    }
+}
+
+/// Open a regular file for reading without following symlinks.
+pub fn open_file_nofollow(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        File::open(path)
+    }
+}
+
+/// Create a directory tree with owner-only (`0700`) permissions on Unix.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !path.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(path)?;
+        }
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
+/// Apply owner-only file permissions on Unix (`0600` or `0700`).
+pub fn set_private_file_perms(path: &Path, executable: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+}
+
+/// Return deduplicable physical extent tuples `(dev, phys_offset_or_tag, length)` when supported
+/// by the OS/filesystem (Linux `FIEMAP`, macOS `F_LOG2PHYS_EXT`).
+pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::file_physical_extents(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::file_physical_extents(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        None
     }
 }
