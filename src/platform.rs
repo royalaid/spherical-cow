@@ -2286,7 +2286,7 @@ impl SafeParentDir {
     pub fn stage_clone_verified(
         self,
         src_path: &Path,
-        mut src_file: File,
+        #[allow(unused_mut)] mut src_file: File,
         leaf: &str,
         expected_sha: &str,
         expected_size: u64,
@@ -2294,7 +2294,9 @@ impl SafeParentDir {
         private_stage: Option<(&Path, &Path)>,
     ) -> io::Result<Option<StagedFile>> {
         use sha2::{Digest, Sha256};
-        use std::io::{Read as _, Seek as _, SeekFrom};
+        use std::io::Read as _;
+        #[cfg(unix)]
+        use std::io::{Seek as _, SeekFrom};
 
         self.reject_symlink_or_dir_leaf(leaf)?;
         let tmp_name = format!(
@@ -2395,6 +2397,7 @@ impl SafeParentDir {
                         }
                         return Err(e);
                     }
+                    #[allow(unused_mut)]
                     let mut cloned = false;
                     #[cfg(target_os = "linux")]
                     {
@@ -2556,6 +2559,7 @@ impl SafeParentDir {
 
 /// Physical extent record returned by OS extent-mapping queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum PhysicalExtent {
     /// Uncompressed physical extent `[start, start + len)` on device `dev` (safe for interval union).
     Range { dev: u64, start: u64, len: u64 },
