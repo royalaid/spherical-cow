@@ -247,13 +247,31 @@ pub fn cache_root_for_target(target_hint: Option<&Path>) -> PathBuf {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = target_hint;
-        if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        let default_root = if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("git-cow-worktree");
+                PathBuf::from(xdg).join("git-cow-worktree")
+            } else {
+                user_home_dir().join(".cache").join("git-cow-worktree")
+            }
+        } else {
+            user_home_dir().join(".cache").join("git-cow-worktree")
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(hint) = target_hint {
+            let real_hint = clean_canonicalize(&nearest_existing_ancestor(hint));
+            let default_probe = nearest_existing_ancestor(&default_root);
+            if linux::is_btrfs(&real_hint) && !linux::same_btrfs_fs(&real_hint, &default_probe) {
+                if let Some(mnt) = linux::btrfs_mount_point(&real_hint) {
+                    let vol_cache = mnt.join(".cow-wt-cache");
+                    if vol_cache.exists() || fs::create_dir_all(&vol_cache).is_ok() {
+                        return vol_cache;
+                    }
+                }
             }
         }
-        user_home_dir().join(".cache").join("git-cow-worktree")
+        #[cfg(not(target_os = "linux"))]
+        let _ = target_hint;
+        default_root
     }
 }
 
@@ -282,6 +300,19 @@ impl FileLock {
             file.lock()?;
             Ok(Some(Self { file }))
         }
+    }
+
+    pub fn lock_shared(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        file.lock_shared()?;
+        Ok(Self { file })
     }
 }
 
@@ -374,6 +405,28 @@ mod linux {
             }
             _ => false,
         }
+    }
+
+    /// Find the mount root of the Btrfs filesystem containing `path` by walking ancestors while
+    /// `statfs_id().fsid` remains identical.
+    pub fn btrfs_mount_point(path: &Path) -> Option<std::path::PathBuf> {
+        let base = statfs_id(path).ok()?;
+        if base.f_type != BTRFS_SUPER_MAGIC {
+            return None;
+        }
+        let mut cur = path.to_path_buf();
+        while let Some(parent) = cur.parent() {
+            if parent == cur {
+                break;
+            }
+            match statfs_id(parent) {
+                Ok(pid) if pid.f_type == BTRFS_SUPER_MAGIC && pid.fsid == base.fsid => {
+                    cur = parent.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        Some(cur)
     }
 
     pub fn create_subvolume(path: &Path) -> io::Result<()> {
@@ -662,17 +715,11 @@ mod macos {
         }
     }
 
-    /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` so shared `clonefile` blocks
-    /// are counted once.
+    /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` using `libc::log2phys`
+    /// (which matches Darwin's `#pragma pack(4)` ABI layout) so shared `clonefile` blocks are
+    /// counted once.
     pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
         use std::os::unix::io::AsRawFd;
-
-        #[repr(C)]
-        struct Log2Phys {
-            l2p_flags: u32,
-            l2p_contigbytes: i64,
-            l2p_devoffset: i64,
-        }
 
         let file = fs::File::open(path).ok()?;
         let meta = file.metadata().ok()?;
@@ -685,7 +732,7 @@ mod macos {
         let mut offset = 0i64;
         let len_i64 = i64::try_from(file_len).ok()?;
         while offset < len_i64 {
-            let mut l2p = Log2Phys {
+            let mut l2p = libc::log2phys {
                 l2p_flags: 0,
                 l2p_contigbytes: len_i64 - offset,
                 l2p_devoffset: offset,
@@ -1129,37 +1176,67 @@ pub fn open_file_nofollow(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Create a directory tree with owner-only (`0700`) permissions on Unix.
+/// Create a directory tree with owner-only (`0700`) permissions on Unix, refusing symlink
+/// directories and failing if private permissions cannot be applied.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing non-directory or symlink path: {}", path.display()),
+            ));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(path)?;
         }
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlink directory: {}", path.display()),
+            ));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(path)
+        fs::create_dir_all(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing symlink directory: {}", path.display()),
+            ));
+        }
+        Ok(())
     }
 }
 
-/// Apply owner-only file permissions on Unix (`0600` or `0700`).
-pub fn set_private_file_perms(path: &Path, executable: bool) {
+/// Apply owner-only file permissions on Unix (`0600` or `0700`), rejecting symlinks.
+pub fn set_private_file_perms(path: &Path, executable: bool) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = if executable { 0o700 } else { 0o600 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
-    {
-        let _ = (path, executable);
-    }
+    let _ = executable;
+    Ok(())
 }
 
 /// Return deduplicable physical extent tuples `(dev, phys_offset_or_tag, length)` when supported

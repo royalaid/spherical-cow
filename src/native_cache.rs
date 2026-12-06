@@ -374,7 +374,21 @@ fn run_driver(name: &str, args: &[OsString]) -> ExitCode {
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"cow-wt-native-obj-v1\0");
+    hasher.update(b"cow-wt-native-obj-v2\0");
+    // Include both invocation driver name (e.g. `cc` vs `c++`) and source extension so identical
+    // preprocessed text for `.c` vs `.cpp` never collides across C and C++ linkage.
+    hasher.update(b"driver=");
+    hasher.update(name.as_bytes());
+    hasher.update(b"\0ext=");
+    hasher.update(
+        parsed
+            .source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    hasher.update(b"\0");
     hasher.update(comp_id.as_bytes());
     hasher.update(b"\0");
     let has_debug_info = parsed
@@ -407,6 +421,9 @@ fn run_driver(name: &str, args: &[OsString]) -> ExitCode {
             .restore_blob_to_file(&manifest.blob_sha256, manifest.size, &parsed.output, false)
             .unwrap_or(false)
         {
+            if env::var("COW_WT_VERBOSE").as_deref() == Ok("1") {
+                eprintln!("cow-wt: native hit {}", parsed.source.display());
+            }
             if !manifest.stderr.is_empty() {
                 let _ = std::io::stderr().write_all(&manifest.stderr);
             }
@@ -433,17 +450,19 @@ fn run_driver(name: &str, args: &[OsString]) -> ExitCode {
         return ExitCode::from(out.status.code().unwrap_or(1) as u8);
     }
 
-    if parsed.output.is_file() && store.ensure_layout().is_ok() {
-        if let Ok((blob_sha, size)) = store.put_blob_from_file(&parsed.output) {
-            let manifest = NativeObjManifest {
-                version: 1,
-                key,
-                blob_sha256: blob_sha,
-                size,
-                created_unix: now_unix_secs(),
-                stderr: out.stderr,
-            };
-            let _ = store.save_native_manifest(&manifest);
+    if parsed.output.is_file() {
+        if let Ok(_shared_lock) = store.lock_shared() {
+            if let Ok((blob_sha, size)) = store.put_blob_from_file(&parsed.output) {
+                let manifest = NativeObjManifest {
+                    version: 1,
+                    key,
+                    blob_sha256: blob_sha,
+                    size,
+                    created_unix: now_unix_secs(),
+                    stderr: out.stderr,
+                };
+                let _ = store.save_native_manifest(&manifest);
+            }
         }
     }
     ExitCode::SUCCESS

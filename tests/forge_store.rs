@@ -81,20 +81,30 @@ fn write_sample_workspace(root: &Path) {
     .unwrap();
 }
 
-fn run_cow_cargo(cwd: &Path, store_dir: &Path, args: &[&str]) -> std::process::Output {
+fn run_cow_cargo(
+    cwd: &Path,
+    store_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
     let mut cmd = Command::new(bin());
     cmd.current_dir(cwd)
         .arg("cargo")
         .args(args)
         .env("COW_WT_STORE_DIR", store_dir)
+        .env("COW_WT_VERBOSE", "1")
         .env_remove("CARGO_INCREMENTAL")
         .env_remove("CARGO_TARGET_DIR")
-        .env_remove("RUSTC_WRAPPER");
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTFLAGS");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     cmd.output().expect("run cow-wt cargo")
 }
 
 #[test]
-fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
+fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
     let tmp = make_temp_base("forge-store-");
     let root = tmp.path();
     let store = root.join("store");
@@ -103,13 +113,13 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
     write_sample_workspace(&wt1);
     write_sample_workspace(&wt2);
 
-    // 1. First dev build in wt1 populates store (even with Cargo's default -C incremental!).
-    let b1 = run_cow_cargo(&wt1, &store, &["build"]);
-    assert!(
-        b1.status.success(),
-        "wt1 build failed:\n{}",
-        String::from_utf8_lossy(&b1.stderr)
-    );
+    // 1. First dev build in wt1 misses and populates store (stripping -C incremental on build 1).
+    let b1 = run_cow_cargo(&wt1, &store, &["build"], &[]);
+    let b1_err = String::from_utf8_lossy(&b1.stderr);
+    assert!(b1.status.success(), "wt1 build failed:\n{b1_err}");
+    assert!(b1_err.contains("cow-wt: miss mylib"), "expected miss mylib:\n{b1_err}");
+    assert!(b1_err.contains("cow-wt: miss mybin"), "expected miss mybin:\n{b1_err}");
+
     let exe_name = if cfg!(windows) { "mybin.exe" } else { "mybin" };
     let out1 = Command::new(wt1.join("target/debug").join(exe_name))
         .output()
@@ -117,43 +127,17 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
     assert!(out1.status.success());
     assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "hello cow");
 
-    let st1 = Command::new(bin())
-        .args(["store", "status"])
-        .env("COW_WT_STORE_DIR", &store)
-        .output()
-        .unwrap();
-    assert!(st1.status.success());
-    let st1_json: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
-    let units_after_wt1 = st1_json["rust_units"].as_u64().unwrap();
-    assert!(
-        units_after_wt1 >= 2,
-        "expected >= 2 cached rust units (mylib + mybin), got {st1_json}"
-    );
-
-    // 2. Second worktree wt2 (fresh target/) hits the exact same store units!
-    let b2 = run_cow_cargo(&wt2, &store, &["build"]);
-    assert!(
-        b2.status.success(),
-        "wt2 build failed:\n{}",
-        String::from_utf8_lossy(&b2.stderr)
-    );
+    // 2. Second worktree wt2 (fresh target/) must actually HIT the store on both crates.
+    let b2 = run_cow_cargo(&wt2, &store, &["build"], &[]);
+    let b2_err = String::from_utf8_lossy(&b2.stderr);
+    assert!(b2.status.success(), "wt2 build failed:\n{b2_err}");
+    assert!(b2_err.contains("cow-wt: hit mylib"), "expected hit mylib in wt2:\n{b2_err}");
+    assert!(b2_err.contains("cow-wt: hit mybin"), "expected hit mybin in wt2:\n{b2_err}");
     let out2 = Command::new(wt2.join("target/debug").join(exe_name))
         .output()
         .expect("run wt2 mybin");
     assert!(out2.status.success());
     assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "hello cow");
-
-    let st2 = Command::new(bin())
-        .args(["store", "status"])
-        .env("COW_WT_STORE_DIR", &store)
-        .output()
-        .unwrap();
-    let st2_json: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
-    assert_eq!(
-        st2_json["rust_units"].as_u64().unwrap(),
-        units_after_wt1,
-        "wt2 should reuse wt1's store units without adding new ones: {st2_json}"
-    );
 
     // 3. Edit wt2/mybin/src/main.rs -> rebuild must reflect new output (incremental path works!).
     fs::write(
@@ -161,7 +145,7 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         "fn main() { println!(\"{}\", mylib::greet(\"updated\")); }\n",
     )
     .unwrap();
-    let b2_edit = run_cow_cargo(&wt2, &store, &["build"]);
+    let b2_edit = run_cow_cargo(&wt2, &store, &["build"], &[]);
     assert!(
         b2_edit.status.success(),
         "wt2 edit build failed:\n{}",
@@ -175,26 +159,24 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         "hello updated"
     );
 
-    // 4. `cow-wt cargo check` caches .rmeta AND replays compiler warnings in wt3.
+    // 4. `cow-wt cargo check` caches .rmeta AND replays compiler warnings on actual hit in wt3.
     let wt3 = root.join("wt3");
     write_sample_workspace(&wt3);
-    let c1 = run_cow_cargo(&wt1, &store, &["check"]);
+    let c1 = run_cow_cargo(&wt1, &store, &["check"], &[]);
     assert!(c1.status.success());
-    assert!(
-        String::from_utf8_lossy(&c1.stderr).contains("unused_helper_for_check_warning"),
-        "expected dead_code warning on check miss:\n{}",
-        String::from_utf8_lossy(&c1.stderr)
-    );
-    let c3 = run_cow_cargo(&wt3, &store, &["check"]);
+    let c1_err = String::from_utf8_lossy(&c1.stderr);
+    assert!(c1_err.contains("unused_helper_for_check_warning"), "{c1_err}");
+
+    let c3 = run_cow_cargo(&wt3, &store, &["check"], &[]);
     assert!(c3.status.success());
+    let c3_err = String::from_utf8_lossy(&c3.stderr);
+    assert!(c3_err.contains("cow-wt: hit mylib"), "expected check hit:\n{c3_err}");
     assert!(
-        String::from_utf8_lossy(&c3.stderr).contains("unused_helper_for_check_warning"),
-        "expected dead_code warning replayed on check store hit:\n{}",
-        String::from_utf8_lossy(&c3.stderr)
+        c3_err.contains("unused_helper_for_check_warning"),
+        "expected dead_code warning replayed on check store hit:\n{c3_err}"
     );
 
-    // 5. Soundness guard: a crate reading env!("CARGO_MANIFEST_DIR") MUST NOT leak wt1's path
-    // into wt2!
+    // 5. Soundness guard: env!("CARGO_MANIFEST_DIR") MUST NOT leak wt1's path into wt2.
     let m1 = root.join("manifest-wt1");
     let m2 = root.join("manifest-wt2");
     for d in [&m1, &m2] {
@@ -210,23 +192,88 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         )
         .unwrap();
     }
-    let mb1 = run_cow_cargo(&m1, &store, &["build"]);
-    assert!(mb1.status.success());
-    let mb2 = run_cow_cargo(&m2, &store, &["build"]);
-    assert!(mb2.status.success());
+    assert!(run_cow_cargo(&m1, &store, &["build"], &[]).status.success());
+    assert!(run_cow_cargo(&m2, &store, &["build"], &[]).status.success());
     let m_exe = if cfg!(windows) { "mdir.exe" } else { "mdir" };
-    let mo1 = Command::new(m1.join("target/debug").join(m_exe))
-        .output()
-        .unwrap();
-    let mo2 = Command::new(m2.join("target/debug").join(m_exe))
-        .output()
-        .unwrap();
+    let mo1 = Command::new(m1.join("target/debug").join(m_exe)).output().unwrap();
+    let mo2 = Command::new(m2.join("target/debug").join(m_exe)).output().unwrap();
     let s1 = String::from_utf8_lossy(&mo1.stdout).trim().to_string();
     let s2 = String::from_utf8_lossy(&mo2.stdout).trim().to_string();
     assert_ne!(s1, s2, "CARGO_MANIFEST_DIR leaked across worktrees!");
     assert!(s2.contains("manifest-wt2"), "expected manifest-wt2, got {s2}");
 
-    // 6. Store verify detects corruption and quarantines it; dry-run leaves it intact.
+    // 6. Soundness guard (S3): user-supplied `--remap-path-prefix` flags must stay in the key!
+    let r1 = root.join("remap-pkg");
+    fs::create_dir_all(r1.join("src")).unwrap();
+    fs::write(
+        r1.join("Cargo.toml"),
+        "[package]\nname = \"rmap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(r1.join("src/main.rs"), "fn main() { println!(\"{}\", file!()); }\n").unwrap();
+    let r_exe = if cfg!(windows) { "rmap.exe" } else { "rmap" };
+    let rf_a = "--remap-path-prefix=src=/alpha-src";
+    let rf_b = "--remap-path-prefix=src=/beta-src";
+    let t_a = root.join("remap-ta");
+    let t_b = root.join("remap-tb");
+    assert!(
+        run_cow_cargo(
+            &r1,
+            &store,
+            &["build"],
+            &[("RUSTFLAGS", rf_a), ("CARGO_TARGET_DIR", &t_a.to_string_lossy())]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_cow_cargo(
+            &r1,
+            &store,
+            &["build"],
+            &[("RUSTFLAGS", rf_b), ("CARGO_TARGET_DIR", &t_b.to_string_lossy())]
+        )
+        .status
+        .success()
+    );
+    let ro_a = String::from_utf8_lossy(
+        &Command::new(t_a.join("debug").join(r_exe)).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+    let ro_b = String::from_utf8_lossy(
+        &Command::new(t_b.join("debug").join(r_exe)).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(ro_a, "/alpha-src/main.rs");
+    assert_eq!(ro_b, "/beta-src/main.rs");
+
+    // 7. Build script invoking `cow-wt --version` inside `cow-wt cargo` must NOT be hijacked (S11).
+    let bs_dir = root.join("bs-cow");
+    fs::create_dir_all(bs_dir.join("src")).unwrap();
+    fs::write(
+        bs_dir.join("Cargo.toml"),
+        "[package]\nname = \"bscow\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        bs_dir.join("build.rs"),
+        format!(
+            "fn main() {{ let out = std::process::Command::new({:?}).arg(\"--version\").output().unwrap(); assert!(out.status.success()); assert!(String::from_utf8_lossy(&out.stdout).contains(\"cow-wt\")); }}\n",
+            bin()
+        ),
+    )
+    .unwrap();
+    fs::write(bs_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let bs_res = run_cow_cargo(&bs_dir, &store, &["build"], &[]);
+    assert!(
+        bs_res.status.success(),
+        "build.rs invoking cow-wt --version failed:\n{}",
+        String::from_utf8_lossy(&bs_res.stderr)
+    );
+
+    // 8. Store verify detects corruption and quarantines it; dry-run leaves it intact.
     let v_ok = Command::new(bin())
         .args(["store", "verify"])
         .env("COW_WT_STORE_DIR", &store)
@@ -238,7 +285,6 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         String::from_utf8_lossy(&v_ok.stdout)
     );
 
-    // Corrupt one blob file and drop a stray file in blobs/.
     let mut victim = None;
     for shard in fs::read_dir(store.join("blobs")).unwrap().flatten() {
         if shard.path().is_dir() {
@@ -281,7 +327,7 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         String::from_utf8_lossy(&v_clean.stdout)
     );
 
-    // 7. Store GC with --max-size 1B evicts manifests & unreferenced blobs.
+    // 9. Store GC with --max-size 1B evicts manifests, orphan .deps.json, quarantine & blobs (S16).
     let gc = Command::new(bin())
         .args(["store", "gc", "--max-size", "1B"])
         .env("COW_WT_STORE_DIR", &store)
@@ -289,13 +335,24 @@ fn cow_cargo_cross_worktree_store_check_manifest_guard_verify_and_gc() {
         .unwrap();
     assert!(gc.status.success());
     let gc_json: serde_json::Value = serde_json::from_slice(&gc.stdout).unwrap();
-    assert!(gc_json["blobs_removed"].as_u64().unwrap() > 0 || gc_json["manifests_removed"].as_u64().unwrap() > 0);
     assert_eq!(gc_json["bytes_remaining"].as_u64().unwrap(), 0);
+
+    let st_after = Command::new(bin())
+        .args(["store", "status"])
+        .env("COW_WT_STORE_DIR", &store)
+        .output()
+        .unwrap();
+    let st_after_json: serde_json::Value = serde_json::from_slice(&st_after.stdout).unwrap();
+    assert_eq!(
+        st_after_json["total_logical_bytes"].as_u64().unwrap(),
+        0,
+        "store status should agree with gc bytes_remaining=0: {st_after_json}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn cow_cargo_native_c_cache_hits_across_worktrees_and_invalidates_on_header_edit() {
+fn cow_cargo_native_c_cache_hits_invalidates_and_separates_c_vs_cpp() {
     if Command::new("cc").arg("--version").output().is_err() {
         eprintln!("skipping native C cache test (no cc on PATH)");
         return;
@@ -320,6 +377,12 @@ fn cow_cargo_native_c_cache_hits_across_worktrees_and_invalidates_on_header_edit
             "#include \"val.h\"\nint cow_c_val(void) { return COW_VAL; }\n",
         )
         .unwrap();
+        // Identical source compiled as .cpp to verify C vs C++ linkage keys don't collide (S4).
+        fs::write(
+            dir.join("helper_cpp.cpp"),
+            "#include \"val.h\"\nint cow_c_val(void) { return COW_VAL; }\n",
+        )
+        .unwrap();
         fs::write(
             dir.join("build.rs"),
             r#"
@@ -328,13 +391,21 @@ use std::path::PathBuf;
 use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=helper.c");
+    println!("cargo:rerun-if-changed=helper_cpp.cpp");
     println!("cargo:rerun-if-changed=val.h");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let obj = out.join("helper.o");
+    let obj_c = out.join("helper.o");
+    let obj_cpp = out.join("helper_cpp.o");
     let lib = out.join("libhelper.a");
-    let st = Command::new("cc").args(["-O2", "-c", "helper.c", "-o"]).arg(&obj).status().unwrap();
+    let st = Command::new("cc").args(["-O2", "-c", "helper.c", "-o"]).arg(&obj_c).status().unwrap();
     assert!(st.success());
-    let st2 = Command::new("ar").args(["crus"]).arg(&lib).arg(&obj).status().unwrap();
+    // Also compile .cpp via c++ if available; must produce a distinct cached object from helper.c.
+    if Command::new("c++").arg("--version").output().is_ok() {
+        let st_cpp = Command::new("c++").args(["-O2", "-c", "helper_cpp.cpp", "-o"]).arg(&obj_cpp).status().unwrap();
+        assert!(st_cpp.success());
+        assert_ne!(std::fs::read(&obj_c).unwrap(), std::fs::read(&obj_cpp).unwrap(), "C and C++ objects must not collide");
+    }
+    let st2 = Command::new("ar").args(["crus"]).arg(&lib).arg(&obj_c).status().unwrap();
     assert!(st2.success());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=helper");
@@ -355,9 +426,10 @@ fn main() {
     let run_native = |cwd: &Path| {
         Command::new(bin())
             .current_dir(cwd)
-            .args(["cargo", "build"])
+            .args(["cargo", "build", "-vv"])
             .env("COW_WT_STORE_DIR", &store)
             .env("COW_WT_NATIVE_CACHE", "1")
+            .env("COW_WT_VERBOSE", "1")
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("RUSTC_WRAPPER")
             .output()
@@ -373,39 +445,20 @@ fn main() {
     let o1 = Command::new(wt1.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o1.stdout).trim(), "77");
 
-    let st1 = Command::new(bin())
-        .args(["store", "status"])
-        .env("COW_WT_STORE_DIR", &store)
-        .output()
-        .unwrap();
-    let st1_json: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
-    assert_eq!(
-        st1_json["native_objects"].as_u64().unwrap(),
-        1,
-        "expected 1 cached C object: {st1_json}"
-    );
-
-    // Second worktree should hit the same cached C object.
+    // Second worktree must report an actual native cache hit.
     let b2 = run_native(&wt2);
-    assert!(
-        b2.status.success(),
-        "wt2 C build failed:\n{}",
+    let b2_all = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&b2.stdout),
         String::from_utf8_lossy(&b2.stderr)
+    );
+    assert!(b2.status.success(), "wt2 C build failed:\n{b2_all}");
+    assert!(
+        b2_all.contains("cow-wt: native hit helper.c"),
+        "expected native hit in wt2:\n{b2_all}"
     );
     let o2 = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o2.stdout).trim(), "77");
-
-    let st2 = Command::new(bin())
-        .args(["store", "status"])
-        .env("COW_WT_STORE_DIR", &store)
-        .output()
-        .unwrap();
-    let st2_json: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
-    assert_eq!(
-        st2_json["native_objects"].as_u64().unwrap(),
-        1,
-        "wt2 should reuse cached C object: {st2_json}"
-    );
 
     // Editing included header `val.h` must invalidate the preprocessed hash and produce 99!
     fs::write(wt2.join("val.h"), "#define COW_VAL 99\n").unwrap();
@@ -416,9 +469,20 @@ fn main() {
 }
 
 #[test]
-fn cow_du_accounts_for_shared_extents_after_copy_ignored() {
+fn cow_du_accounts_for_shared_extents_and_ignores_sparse_holes() {
     let tmp = make_temp_base("forge-du-");
     let root = tmp.path();
+
+    // Detect actual filesystem backend at `root` before asserting CoW extent expectations (S18).
+    let st_out = Command::new(bin())
+        .args(["status", "--target-dir"])
+        .arg(root)
+        .env("GIT_COW_CACHE_DIR", root.join("cache"))
+        .output()
+        .unwrap();
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    let backend = st_json["backend"].as_str().unwrap_or("unsupported");
+
     let src = root.join("src_repo");
     let dst = root.join("dst_repo");
     fs::create_dir_all(src.join("target")).unwrap();
@@ -455,18 +519,45 @@ fn cow_du_accounts_for_shared_extents_after_copy_ignored() {
     );
     let du_json: serde_json::Value = serde_json::from_slice(&du.stdout).unwrap();
     assert_eq!(du_json["files_scanned"].as_u64().unwrap(), 2);
-    let logical = du_json["logical_bytes"].as_u64().unwrap();
-    assert_eq!(logical, 1024 * 1024);
+    assert_eq!(du_json["logical_bytes"].as_u64().unwrap(), 1024 * 1024);
 
-    let mode = du_json["extent_accounting"].as_str().unwrap_or("");
-    if mode == "fiemap" || mode == "f_log2phys_ext" {
-        // Flush delayed allocation if needed; on real Btrfs/APFS CoW the two 512 KiB clones share
-        // the same physical extents, so unique_physical_bytes should be strictly less than logical.
+    if backend == "btrfs" {
+        assert_eq!(du_json["extent_accounting"].as_str().unwrap(), "fiemap");
         let unique = du_json["unique_physical_bytes"].as_u64().unwrap();
         assert!(
             unique <= 600 * 1024,
-            "expected shared CoW extents (~512 KiB unique vs 1024 KiB logical), got {du_json}"
+            "expected shared Btrfs extents (~512 KiB unique), got {du_json}"
+        );
+        assert!(du_json["shared_savings_bytes"].as_u64().unwrap() > 400 * 1024);
+    } else if backend == "apfs" {
+        assert_eq!(
+            du_json["extent_accounting"].as_str().unwrap(),
+            "f_log2phys_ext",
+            "expected real APFS F_LOG2PHYS_EXT accounting (not fallback): {du_json}"
+        );
+        let unique = du_json["unique_physical_bytes"].as_u64().unwrap();
+        assert!(
+            unique <= 600 * 1024,
+            "expected shared APFS extents (~512 KiB unique), got {du_json}"
         );
         assert!(du_json["shared_savings_bytes"].as_u64().unwrap() > 400 * 1024);
     }
+
+    // Sparse file test (S17): a 2 MiB sparse file with 0 allocated blocks must report 0 shared
+    // savings, never misattributing sparse holes to CoW sharing.
+    let sparse_dir = root.join("sparse");
+    fs::create_dir_all(&sparse_dir).unwrap();
+    let sparse_file = fs::File::create(sparse_dir.join("hole.bin")).unwrap();
+    sparse_file.set_len(2 * 1024 * 1024).unwrap();
+    drop(sparse_file);
+
+    let du_sparse = Command::new(bin()).arg("du").arg(&sparse_dir).output().unwrap();
+    assert!(du_sparse.status.success());
+    let sp_json: serde_json::Value = serde_json::from_slice(&du_sparse.stdout).unwrap();
+    assert_eq!(sp_json["logical_bytes"].as_u64().unwrap(), 2 * 1024 * 1024);
+    assert_eq!(
+        sp_json["shared_savings_bytes"].as_u64().unwrap(),
+        0,
+        "sparse holes must not be reported as CoW savings: {sp_json}"
+    );
 }

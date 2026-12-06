@@ -5,7 +5,7 @@
 use crate::platform;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -148,6 +148,8 @@ pub struct DuRootReport {
     pub files: u64,
     pub logical_bytes: u64,
     pub logical_mib: f64,
+    pub allocated_bytes: u64,
+    pub allocated_mib: f64,
     pub unique_physical_bytes: u64,
     pub unique_physical_mib: f64,
 }
@@ -158,6 +160,8 @@ pub struct DuReport {
     pub files_scanned: u64,
     pub logical_bytes: u64,
     pub logical_mib: f64,
+    pub allocated_bytes: u64,
+    pub allocated_mib: f64,
     pub unique_physical_bytes: u64,
     pub unique_physical_mib: f64,
     pub shared_savings_bytes: u64,
@@ -170,12 +174,76 @@ fn to_mib(bytes: u64) -> f64 {
     (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
 }
 
+/// Accumulate physical extent ranges per device (separating real physical intervals from
+/// inode-private inline/delalloc tags with high bit set) and compute exact union byte count so
+/// partially overlapping extents after a clone-and-modify are never double-counted.
+#[derive(Default)]
+struct ExtentUnion {
+    /// Real physical ranges `(start, end)` per device.
+    ranges_by_dev: HashMap<u64, Vec<(u64, u64)>>,
+    /// Inode-private inline/unflushed extent bytes (not merged across inodes).
+    private_bytes: u64,
+}
+
+impl ExtentUnion {
+    fn add_extents(&mut self, exts: &[(u64, u64, u64)]) -> u64 {
+        let mut file_alloc = 0u64;
+        for &(dev, phys_or_tag, len) in exts {
+            if len == 0 {
+                continue;
+            }
+            file_alloc = file_alloc.saturating_add(len);
+            if (phys_or_tag & (1u64 << 63)) != 0 {
+                self.private_bytes = self.private_bytes.saturating_add(len);
+            } else {
+                let end = phys_or_tag.saturating_add(len);
+                self.ranges_by_dev
+                    .entry(dev)
+                    .or_default()
+                    .push((phys_or_tag, end));
+            }
+        }
+        file_alloc
+    }
+
+    fn add_fallback(&mut self, bytes: u64) {
+        self.private_bytes = self.private_bytes.saturating_add(bytes);
+    }
+
+    fn unique_bytes(self) -> u64 {
+        let mut total = self.private_bytes;
+        for (_, mut spans) in self.ranges_by_dev {
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_unstable();
+            let mut cur_s = spans[0].0;
+            let mut cur_e = spans[0].1;
+            for (s, e) in spans.into_iter().skip(1) {
+                if s <= cur_e {
+                    if e > cur_e {
+                        cur_e = e;
+                    }
+                } else {
+                    total = total.saturating_add(cur_e.saturating_sub(cur_s));
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            total = total.saturating_add(cur_e.saturating_sub(cur_s));
+        }
+        total
+    }
+}
+
 type ExtentList = Vec<(u64, u64, u64)>;
 type FileExtents = (PathBuf, u64, Option<ExtentList>);
 type RootExtents = (PathBuf, Vec<FileExtents>);
 
-/// Measure logical vs deduplicated physical disk usage across one or more trees, counting shared
-/// CoW extents (Linux `FIEMAP`, macOS `F_LOG2PHYS_EXT`) once across all scanned roots.
+/// Measure logical, per-file allocated, and deduplicated physical disk usage across one or more
+/// trees, unioning overlapping physical extent ranges per device (Linux `FIEMAP`, macOS
+/// `F_LOG2PHYS_EXT`) so shared CoW extents are counted once and sparse holes are not misreported
+/// as CoW savings.
 pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
     if roots.is_empty() {
         return Err(io::Error::new(
@@ -236,9 +304,9 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
         })
         .collect();
 
-    let mut global_extents: HashSet<(u64, u64, u64)> = HashSet::new();
+    let mut global_union = ExtentUnion::default();
     let mut global_logical = 0u64;
-    let mut global_unique = 0u64;
+    let mut global_allocated = 0u64;
     let mut total_files = 0u64;
     let mut used_extents = false;
     let mut used_fallback = false;
@@ -246,8 +314,8 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
 
     for (root, items) in queried {
         let mut r_logical = 0u64;
-        let mut r_unique = 0u64;
-        let mut r_extents: HashSet<(u64, u64, u64)> = HashSet::new();
+        let mut r_allocated = 0u64;
+        let mut r_union = ExtentUnion::default();
         let r_files = items.len() as u64;
         total_files += r_files;
 
@@ -259,39 +327,41 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
                     if len > 0 {
                         used_extents = true;
                     }
-                    for key in list {
-                        if r_extents.insert(key) {
-                            r_unique = r_unique.saturating_add(key.2);
-                        }
-                        if global_extents.insert(key) {
-                            global_unique = global_unique.saturating_add(key.2);
-                        }
-                    }
+                    let file_alloc = r_union.add_extents(&list);
+                    let _ = global_union.add_extents(&list);
+                    r_allocated = r_allocated.saturating_add(file_alloc);
+                    global_allocated = global_allocated.saturating_add(file_alloc);
                 }
                 None => {
                     used_fallback = true;
                     let fallback_bytes = fallback_allocated_bytes(&p, len);
-                    r_unique = r_unique.saturating_add(fallback_bytes);
-                    global_unique = global_unique.saturating_add(fallback_bytes);
+                    r_union.add_fallback(fallback_bytes);
+                    global_union.add_fallback(fallback_bytes);
+                    r_allocated = r_allocated.saturating_add(fallback_bytes);
+                    global_allocated = global_allocated.saturating_add(fallback_bytes);
                 }
             }
         }
 
+        let r_unique = r_union.unique_bytes();
         root_reports.push(DuRootReport {
             path: root.to_string_lossy().into_owned(),
             files: r_files,
             logical_bytes: r_logical,
             logical_mib: to_mib(r_logical),
+            allocated_bytes: r_allocated,
+            allocated_mib: to_mib(r_allocated),
             unique_physical_bytes: r_unique,
             unique_physical_mib: to_mib(r_unique),
         });
     }
 
-    // Clamp physical accounting to logical when block rounding pushes single-file physical > logical
-    // for savings calculation only; report raw unique_physical_bytes truthfully.
-    let shared_savings = global_logical.saturating_sub(global_unique);
-    let savings_pct = if global_logical > 0 {
-        ((shared_savings as f64 / global_logical as f64) * 1000.0).round() / 10.0
+    let global_unique = global_union.unique_bytes();
+    // Compare deduplicated physical union against per-file allocated bytes (not logical bytes)
+    // so sparse file holes are never misattributed to CoW sharing.
+    let shared_savings = global_allocated.saturating_sub(global_unique);
+    let savings_pct = if global_allocated > 0 {
+        ((shared_savings as f64 / global_allocated as f64) * 1000.0).round() / 10.0
     } else {
         0.0
     };
@@ -320,6 +390,8 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
         files_scanned: total_files,
         logical_bytes: global_logical,
         logical_mib: to_mib(global_logical),
+        allocated_bytes: global_allocated,
+        allocated_mib: to_mib(global_allocated),
         unique_physical_bytes: global_unique,
         unique_physical_mib: to_mib(global_unique),
         shared_savings_bytes: shared_savings,
