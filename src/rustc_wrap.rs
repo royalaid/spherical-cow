@@ -624,20 +624,36 @@ fn sidecar_id_path(artifact: &Path) -> Option<PathBuf> {
 }
 
 fn stage_file_atomic_nofollow(
+    store: &BuildStore,
     out_root: &Path,
     dst: &Path,
     bytes: &[u8],
 ) -> io::Result<platform::StagedFile> {
     let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
-    parent.stage_atomic_bytes(&leaf, bytes)
+    let _ = platform::create_private_dir_all(&store.staging_dir());
+    let stage_dir = store.staging_dir();
+    parent.stage_atomic_bytes(&leaf, bytes, Some((store.root(), &stage_dir)))
 }
 
-fn write_file_atomic_nofollow(out_root: &Path, dst: &Path, bytes: &[u8]) -> io::Result<bool> {
+fn write_file_atomic_nofollow(
+    store: &BuildStore,
+    out_root: &Path,
+    dst: &Path,
+    bytes: &[u8],
+) -> io::Result<bool> {
     let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
-    parent.write_atomic_bytes(&leaf, bytes)
+    let _ = platform::create_private_dir_all(&store.staging_dir());
+    let stage_dir = store.staging_dir();
+    parent.write_atomic_bytes(&leaf, bytes, Some((store.root(), &stage_dir)))
 }
 
-fn write_sidecar_id(out_root: &Path, artifact: &Path, unit_key: &str, file_sha: &str) {
+fn write_sidecar_id(
+    store: &BuildStore,
+    out_root: &Path,
+    artifact: &Path,
+    unit_key: &str,
+    file_sha: &str,
+) {
     let Some(sidecar) = sidecar_id_path(artifact) else {
         return;
     };
@@ -654,7 +670,7 @@ fn write_sidecar_id(out_root: &Path, artifact: &Path, unit_key: &str, file_sha: 
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let body = format!("{}:{}:{unit_key}:{file_sha}\n", meta.len(), mtime_ns);
-    let _ = write_file_atomic_nofollow(out_root, &sidecar, body.as_bytes());
+    let _ = write_file_atomic_nofollow(store, out_root, &sidecar, body.as_bytes());
 }
 
 fn extern_identity(path: &Path) -> Option<String> {
@@ -1964,7 +1980,7 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
                 forward_streams(&out.stdout, &out.stderr);
                 return ExitCode::SUCCESS;
             };
-            write_sidecar_id(&parsed.out_dir, out_p, &unit_id_tag, &sha);
+            write_sidecar_id(&store, &parsed.out_dir, out_p, &unit_id_tag, &sha);
             stored_outputs.push(StoredOutput {
                 rel_path: rel_str,
                 sha256: sha,
@@ -2096,7 +2112,8 @@ fn restore_unit_outputs(
                 build_out_dir,
                 crate_name,
             );
-            let Ok(sf) = stage_file_atomic_nofollow(out_dir, &dst, expanded.as_bytes()) else {
+            let Ok(sf) = stage_file_atomic_nofollow(store, out_dir, &dst, expanded.as_bytes())
+            else {
                 return false;
             };
             staged.push((sf, dst, None));
@@ -2117,7 +2134,7 @@ fn restore_unit_outputs(
             return false;
         }
         if let Some(sha) = maybe_sha {
-            write_sidecar_id(out_dir, &dst, &unit_id_tag, &sha);
+            write_sidecar_id(store, out_dir, &dst, &unit_id_tag, &sha);
         }
     }
     true

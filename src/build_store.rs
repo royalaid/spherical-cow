@@ -219,6 +219,10 @@ impl BuildStore {
         self.root.join("quarantine")
     }
 
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root.join("staging")
+    }
+
     pub fn native_wrappers_dir(&self) -> PathBuf {
         self.root.join("native-wrappers")
     }
@@ -247,6 +251,7 @@ impl BuildStore {
         platform::create_private_dir_all(&self.units_dir())?;
         platform::create_private_dir_all(&self.native_dir())?;
         platform::create_private_dir_all(&self.quarantine_dir())?;
+        platform::create_private_dir_all(&self.staging_dir())?;
         Ok(())
     }
 
@@ -386,6 +391,8 @@ impl BuildStore {
             return Ok(None);
         };
 
+        let _ = platform::create_private_dir_all(&self.staging_dir());
+        let stage_dir = self.staging_dir();
         match out_parent.stage_clone_verified(
             &blob,
             blob_file,
@@ -393,6 +400,7 @@ impl BuildStore {
             sha,
             expected_size,
             executable,
+            Some((&self.root, &stage_dir)),
         ) {
             Ok(Some(staged)) => {
                 let _ = blob_parent.touch_leaf_mtime(&blob_leaf);
@@ -604,6 +612,7 @@ impl BuildStore {
             self.units_dir(),
             self.native_dir(),
             self.quarantine_dir(),
+            self.staging_dir(),
         ] {
             match fs::symlink_metadata(&d) {
                 Ok(meta) => {
@@ -935,6 +944,14 @@ impl BuildStore {
         for p in walk_files(&self.blobs_dir()) {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with(".tmp-") || name.starts_with(".blob-") {
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    temp_files.push((p, meta.len()));
+                }
+            }
+        }
+        for p in walk_files(&self.staging_dir()) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(".cow-") {
                 if let Ok(meta) = fs::symlink_metadata(&p) {
                     temp_files.push((p, meta.len()));
                 }

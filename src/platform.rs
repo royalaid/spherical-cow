@@ -1415,15 +1415,15 @@ fn current_process_umask() -> libc::mode_t {
     }
 }
 
-/// A staged, verified temporary file inside a validated `SafeParentDir` (optionally inside a
-/// private `0700` staging subdirectory on the same filesystem), keeping its open file descriptor
-/// pinned and mode private (`0600`) until `publish()` completes. Dropping an unpublished
-/// `StagedFile` removes only its own private temp file/staging dir (never touching any
-/// destination leaf).
+/// A staged, verified temporary file inside a validated `SafeParentDir` (optionally staged inside
+/// an existing owner-only `0700` same-filesystem directory such as the build store's `staging/`),
+/// keeping its open file descriptor pinned and mode private (`0600`) until `publish()` completes.
+/// Dropping an unpublished `StagedFile` removes only its own private temp file (never touching
+/// any destination leaf or creating/removing subdirectories in an untrusted parent).
 pub struct StagedFile {
     parent: SafeParentDir,
     #[cfg(unix)]
-    stage_dir: Option<(std::os::unix::io::OwnedFd, String)>,
+    stage_dir_fd: Option<std::os::unix::io::OwnedFd>,
     tmp_name: String,
     leaf: String,
     #[cfg(unix)]
@@ -1441,27 +1441,9 @@ impl StagedFile {
     #[cfg(unix)]
     fn stage_dir_raw_fd(&self) -> libc::c_int {
         use std::os::unix::io::AsRawFd;
-        match &self.stage_dir {
-            Some((fd, _)) => fd.as_raw_fd(),
+        match &self.stage_dir_fd {
+            Some(fd) => fd.as_raw_fd(),
             None => self.parent.dir_fd.as_raw_fd(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn remove_stage_dir_if_any(&mut self) {
-        use std::ffi::CString;
-        use std::os::unix::io::AsRawFd;
-        if let Some((fd, name)) = self.stage_dir.take() {
-            drop(fd);
-            if let Ok(c_name) = CString::new(name.as_bytes()) {
-                unsafe {
-                    libc::unlinkat(
-                        self.parent.dir_fd.as_raw_fd(),
-                        c_name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    );
-                }
-            }
         }
     }
 
@@ -1513,18 +1495,12 @@ impl StagedFile {
             let post_meta = f.metadata()?;
             let ok = post_meta.nlink() == 1
                 && self.parent.stat_leaf_identity(&self.leaf).ok() == Some((self.dev, self.ino));
-            let fchmod_res = if ok {
+            if ok {
                 let frc = unsafe { libc::fchmod(f.as_raw_fd(), self.final_mode) };
                 if frc != 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
+                    return Err(io::Error::last_os_error());
                 }
-            } else {
-                Ok(())
-            };
-            self.remove_stage_dir_if_any();
-            fchmod_res?;
+            }
             Ok(ok)
         }
 
@@ -1552,15 +1528,11 @@ impl Drop for StagedFile {
                 let src_dir_fd = self.stage_dir_raw_fd();
                 unlink_fd_leaf_if_identity(src_dir_fd, &self.tmp_name, self.dev, self.ino);
                 self.file = None;
-                self.remove_stage_dir_if_any();
             }
             #[cfg(not(unix))]
             {
                 self.parent.unlink_leaf(&self.tmp_name);
             }
-        } else {
-            #[cfg(unix)]
-            self.remove_stage_dir_if_any();
         }
     }
 }
@@ -1608,12 +1580,99 @@ unsafe extern "C" {
         flags: libc::c_uint,
     ) -> libc::c_int;
     fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_uint) -> *mut libc::c_void;
     fn acl_set_fd_np(
         fd: libc::c_int,
         acl: *mut libc::c_void,
         acl_type: libc::c_uint,
     ) -> libc::c_int;
     fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Check that a directory fd is owned by the current effective UID, not group- or world-writable,
+/// and (on macOS) has no extended ACL attached, so untrusted users cannot rename/substitute
+/// entries or inject inherited write ACLs into files staged inside it.
+#[cfg(unix)]
+fn is_dir_fd_protected_from_untrusted_writes(fd: libc::c_int) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid || (st.st_mode & 0o022) != 0 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if !acl.is_null() {
+            unsafe {
+                acl_free(acl);
+            }
+            return false;
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if err != Some(libc::ENOENT)
+            && err != Some(libc::ENOTSUP)
+            && err != Some(libc::EOPNOTSUPP)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Open an existing trusted `0700` staging directory beneath `store_root` (if present on the
+/// exact same device as `target_dir_fd`), verifying owner-only mode and clearing any extended ACL.
+#[cfg(unix)]
+fn open_same_dev_private_stage_dir(
+    store_root: &Path,
+    stage_dir: &Path,
+    target_dir_fd: libc::c_int,
+) -> Option<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut target_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(target_dir_fd, &mut target_st) } != 0 {
+        return None;
+    }
+    let (parent, leaf) = SafeParentDir::open_existing(store_root, stage_dir).ok()?;
+    let mut parent_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(parent.dir_fd.as_raw_fd(), &mut parent_st) } != 0 {
+        return None;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if parent_st.st_uid != euid || (parent_st.st_mode & 0o077) != 0 {
+        return None;
+    }
+    if !is_dir_fd_protected_from_untrusted_writes(parent.dir_fd.as_raw_fd()) {
+        return None;
+    }
+    let c_leaf = CString::new(leaf.as_bytes()).ok()?;
+    let raw = unsafe {
+        libc::openat(
+            parent.dir_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    if st.st_dev != target_st.st_dev || st.st_uid != euid || (st.st_mode & 0o077) != 0 {
+        return None;
+    }
+    if !is_dir_fd_protected_from_untrusted_writes(fd.as_raw_fd()) {
+        return None;
+    }
+    Some(fd)
 }
 
 /// Strip inherited ACLs and enforce strictly private owner-only mode (`0700` for staging dirs,
@@ -1942,62 +2001,42 @@ impl SafeParentDir {
         stat_fd_leaf_identity(self.dir_fd.as_raw_fd(), leaf)
     }
 
-    /// On macOS, create a fresh private staging subdirectory inside `self.dir_fd`, clear all
-    /// inherited extended ACL entries (`ACL_TYPE_EXTENDED`), and enforce `0o700` before any
-    /// staged payload file is created inside it.
-    #[cfg(target_os = "macos")]
-    fn create_private_stage_dir(&self) -> io::Result<(std::os::unix::io::OwnedFd, String)> {
-        use std::ffi::CString;
-        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    /// Resolve a safe staging directory fd on Unix: prefer the caller-supplied `0700` store
+    /// staging directory when it lives on the same filesystem (`st_dev`), otherwise verify that
+    /// `self.dir_fd` itself is protected from untrusted renames and inherited ACLs (failing closed
+    /// with `PermissionDenied` if neither is true).
+    #[cfg(unix)]
+    fn resolve_safe_stage_dir(
+        &self,
+        private_stage: Option<(&Path, &Path)>,
+    ) -> io::Result<Option<std::os::unix::io::OwnedFd>> {
+        use std::os::unix::io::AsRawFd;
 
-        let sdir_name = format!(
-            ".cow-stage-{}-{}",
-            std::process::id(),
-            &uuid::Uuid::new_v4().simple().to_string()[..10]
-        );
-        let c_sdir = CString::new(sdir_name.as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "stage dir name contains NUL")
-        })?;
-        if unsafe { libc::mkdirat(self.dir_fd.as_raw_fd(), c_sdir.as_ptr(), 0o700) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let sfd_raw = unsafe {
-            libc::openat(
-                self.dir_fd.as_raw_fd(),
-                c_sdir.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if sfd_raw < 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                libc::unlinkat(
-                    self.dir_fd.as_raw_fd(),
-                    c_sdir.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                );
+        if let Some((store_root, stage_dir)) = private_stage {
+            if let Some(fd) =
+                open_same_dev_private_stage_dir(store_root, stage_dir, self.dir_fd.as_raw_fd())
+            {
+                return Ok(Some(fd));
             }
-            return Err(err);
         }
-        let sfd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
-        if let Err(e) = enforce_private_fd(sfd.as_raw_fd(), 0o700) {
-            drop(sfd);
-            unsafe {
-                libc::unlinkat(
-                    self.dir_fd.as_raw_fd(),
-                    c_sdir.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                );
-            }
-            return Err(e);
+        if is_dir_fd_protected_from_untrusted_writes(self.dir_fd.as_raw_fd()) {
+            return Ok(None);
         }
-        Ok((sfd, sdir_name))
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "destination parent is not protected from untrusted renames/ACLs and no same-device private staging dir is available",
+        ))
     }
 
-    /// Stage `bytes` into a private temporary file relative to this validated directory handle
-    /// (inside an ACL-cleared `0o700` staging directory on macOS; `0o600` everywhere), returning a
-    /// `StagedFile` ready for atomic `publish()`.
-    pub fn stage_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<StagedFile> {
+    /// Stage `bytes` into a private (`0600`) temporary file inside a trusted same-filesystem
+    /// staging directory (`private_stage`, or `self.dir_fd` when verified protected from untrusted
+    /// writes/ACLs), returning a `StagedFile` ready for atomic `publish()`.
+    pub fn stage_atomic_bytes(
+        self,
+        leaf: &str,
+        bytes: &[u8],
+        private_stage: Option<(&Path, &Path)>,
+    ) -> io::Result<StagedFile> {
         use std::io::Write as _;
 
         self.reject_symlink_or_dir_leaf(leaf)?;
@@ -2016,31 +2055,12 @@ impl SafeParentDir {
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
             })?;
-
-            #[allow(unused_mut)]
-            let mut stage_dir: Option<(std::os::unix::io::OwnedFd, String)> = None;
-            #[cfg(target_os = "macos")]
-            {
-                stage_dir = Some(self.create_private_stage_dir()?);
-            }
-            let active_dir_fd = match &stage_dir {
-                Some((fd, _)) => fd.as_raw_fd(),
+            let stage_dir_fd = self.resolve_safe_stage_dir(private_stage)?;
+            let active_dir_fd = match &stage_dir_fd {
+                Some(fd) => fd.as_raw_fd(),
                 None => self.dir_fd.as_raw_fd(),
             };
-            let cleanup_stage = |parent_fd: libc::c_int,
-                                 sdir: Option<(std::os::unix::io::OwnedFd, String)>| {
-                if let Some((fd, name)) = sdir {
-                    drop(fd);
-                    if let Ok(c_name) = CString::new(name.as_bytes()) {
-                        unsafe {
-                            libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR);
-                        }
-                    }
-                }
-            };
 
-            // Keep staged temp file strictly private (0o600, inside ACL-cleared 0o700 stage dir on
-            // macOS) through publication, then apply `0o644 & !umask` after publish.
             let fd = unsafe {
                 libc::openat(
                     active_dir_fd,
@@ -2050,9 +2070,7 @@ impl SafeParentDir {
                 )
             };
             if fd < 0 {
-                let err = io::Error::last_os_error();
-                cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
-                return Err(err);
+                return Err(io::Error::last_os_error());
             }
             let mut f = unsafe { File::from_raw_fd(fd) };
             let meta = match f.metadata() {
@@ -2062,7 +2080,6 @@ impl SafeParentDir {
                     unsafe {
                         libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                     }
-                    cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "staged temp is not a regular file",
@@ -2073,7 +2090,6 @@ impl SafeParentDir {
                     unsafe {
                         libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                     }
-                    cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                     return Err(e);
                 }
             };
@@ -2084,13 +2100,12 @@ impl SafeParentDir {
             {
                 unlink_fd_leaf_if_identity(active_dir_fd, &tmp_name, dev, ino);
                 drop(f);
-                cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                 return Err(e);
             }
             let final_mode = (0o644 as libc::mode_t) & !current_process_umask();
             Ok(StagedFile {
                 parent: self,
-                stage_dir,
+                stage_dir_fd,
                 tmp_name,
                 leaf: leaf.to_string(),
                 file: Some(f),
@@ -2103,6 +2118,7 @@ impl SafeParentDir {
 
         #[cfg(not(unix))]
         {
+            let _ = private_stage;
             let tmp_path = self.dir_path.join(&tmp_name);
             let mut f = fs::OpenOptions::new()
                 .write(true)
@@ -2123,15 +2139,20 @@ impl SafeParentDir {
     }
 
     /// Atomically stage and publish `bytes` into `leaf` relative to this validated directory handle.
-    pub fn write_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<bool> {
-        self.stage_atomic_bytes(leaf, bytes)?.publish()
+    pub fn write_atomic_bytes(
+        self,
+        leaf: &str,
+        bytes: &[u8],
+        private_stage: Option<(&Path, &Path)>,
+    ) -> io::Result<bool> {
+        self.stage_atomic_bytes(leaf, bytes, private_stage)?
+            .publish()
     }
 
-    /// Stage a CoW-cloned copy of `src_file` into a private temp file relative to this validated
-    /// directory handle, verify its exact SHA-256 + byte length directly on the open staged handle,
-    /// and return `Ok(Some(StagedFile))` ready for atomic `publish()` (keeping the verified fd
-    /// pinned until publication completes). Uses owner-only (`0600`/`0700`) or umask-masked modes
-    /// so restrictive umasks are never widened.
+    /// Stage a CoW-cloned copy of `src_file` into a private (`0600`) temp file inside a trusted
+    /// same-filesystem staging directory (`private_stage`, or `self.dir_fd` when verified protected
+    /// from untrusted writes/ACLs), verify its exact SHA-256 + byte length directly on the open
+    /// staged handle, and return `Ok(Some(StagedFile))` ready for atomic `publish()`.
     pub fn stage_clone_verified(
         self,
         src_path: &Path,
@@ -2140,6 +2161,7 @@ impl SafeParentDir {
         expected_sha: &str,
         expected_size: u64,
         executable: bool,
+        private_stage: Option<(&Path, &Path)>,
     ) -> io::Result<Option<StagedFile>> {
         use sha2::{Digest, Sha256};
         use std::io::{Read as _, Seek as _, SeekFrom};
@@ -2167,31 +2189,26 @@ impl SafeParentDir {
             if !src_meta.is_file() || (src_meta.mode() & 0o077) != 0 {
                 return Ok(None);
             }
-            // Keep staged files strictly private (0o600) through verification and publication on
-            // both cloned and copied paths, then apply `(0o755|0o644) & !umask` in `publish()`.
             let base_mode: libc::mode_t = if executable { 0o755 } else { 0o644 };
             let final_mode: libc::mode_t = base_mode & !current_process_umask();
 
-            #[allow(unused_mut)]
-            let mut stage_dir: Option<(std::os::unix::io::OwnedFd, String)> = None;
+            let stage_dir_fd = self.resolve_safe_stage_dir(private_stage)?;
+            let active_dir_fd = match &stage_dir_fd {
+                Some(fd) => fd.as_raw_fd(),
+                None => self.dir_fd.as_raw_fd(),
+            };
+
             #[allow(unused_mut)]
             let mut staged_file: Option<File> = None;
 
-            // On macOS, always create a private ACL-stripped 0700 staging subdirectory on the same
-            // filesystem so neither `fclonefileat` nor the `openat` copy fallback can ever inherit
-            // destination-directory ACL write grants or expose pre-verified bytes.
             #[cfg(target_os = "macos")]
             {
                 const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
                 const CLONE_NOOWNERCOPY: libc::c_uint = 0x0002;
-
-                let (sfd, sdir_name) = self.create_private_stage_dir()?;
-
-                // Attempt APFS `fclonefileat` inside the ACL-stripped 0700 staging directory.
                 let rc = unsafe {
                     fclonefileat(
                         src_file.as_raw_fd(),
-                        sfd.as_raw_fd(),
+                        active_dir_fd,
                         c_tmp.as_ptr(),
                         CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
                     )
@@ -2199,7 +2216,7 @@ impl SafeParentDir {
                 if rc == 0 {
                     let fd = unsafe {
                         libc::openat(
-                            sfd.as_raw_fd(),
+                            active_dir_fd,
                             c_tmp.as_ptr(),
                             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                         )
@@ -2211,32 +2228,16 @@ impl SafeParentDir {
                         } else {
                             drop(f);
                             unsafe {
-                                libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                                libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                             }
                         }
                     } else {
                         unsafe {
-                            libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                            libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                         }
                     }
                 }
-                stage_dir = Some((sfd, sdir_name));
             }
-
-            let active_dir_fd = match &stage_dir {
-                Some((fd, _)) => fd.as_raw_fd(),
-                None => self.dir_fd.as_raw_fd(),
-            };
-            let cleanup_stage = |parent_fd: libc::c_int, sdir: Option<(std::os::unix::io::OwnedFd, String)>| {
-                if let Some((fd, name)) = sdir {
-                    drop(fd);
-                    if let Ok(c_name) = CString::new(name.as_bytes()) {
-                        unsafe {
-                            libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR);
-                        }
-                    }
-                }
-            };
 
             let mut staged = match staged_file {
                 Some(f) => f,
@@ -2254,9 +2255,7 @@ impl SafeParentDir {
                         )
                     };
                     if fd < 0 {
-                        let err = io::Error::last_os_error();
-                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
-                        return Err(err);
+                        return Err(io::Error::last_os_error());
                     }
                     let mut f = unsafe { File::from_raw_fd(fd) };
                     if let Err(e) = enforce_private_fd(f.as_raw_fd(), 0o600) {
@@ -2264,7 +2263,6 @@ impl SafeParentDir {
                         unsafe {
                             libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                         }
-                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                         return Err(e);
                     }
                     let mut cloned = false;
@@ -2287,7 +2285,6 @@ impl SafeParentDir {
                             unsafe {
                                 libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                             }
-                            cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                             return Err(e);
                         }
                     }
@@ -2296,7 +2293,6 @@ impl SafeParentDir {
                         unsafe {
                             libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                         }
-                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                         return Err(e);
                     }
                     f
@@ -2310,7 +2306,6 @@ impl SafeParentDir {
                     unsafe {
                         libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                     }
-                    cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                     return Ok(None);
                 }
                 Err(e) => {
@@ -2318,7 +2313,6 @@ impl SafeParentDir {
                     unsafe {
                         libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
                     }
-                    cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                     return Err(e);
                 }
             };
@@ -2343,7 +2337,6 @@ impl SafeParentDir {
                             expected_ino,
                         );
                         drop(staged);
-                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                         return Err(e);
                     }
                 }
@@ -2362,13 +2355,12 @@ impl SafeParentDir {
                     expected_ino,
                 );
                 drop(staged);
-                cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
                 return Ok(None);
             }
 
             Ok(Some(StagedFile {
                 parent: self,
-                stage_dir,
+                stage_dir_fd,
                 tmp_name,
                 leaf: leaf.to_string(),
                 file: Some(staged),
@@ -2381,7 +2373,7 @@ impl SafeParentDir {
 
         #[cfg(not(unix))]
         {
-            let _ = (src_file, executable);
+            let _ = (src_file, executable, private_stage);
             let tmp_path = self.dir_path.join(&tmp_name);
             if cow_clone_file(src_path, &tmp_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
