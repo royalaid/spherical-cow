@@ -1333,12 +1333,10 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-        let mut created = false;
         if fs::symlink_metadata(path).is_err() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(path)?;
-            created = true;
         }
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
@@ -1363,11 +1361,7 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
                 format!("store directory not owned by current user: {}", path.display()),
             ));
         }
-        if created && (st.st_mode & 0o777) != 0o700 {
-            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        } else if (st.st_mode & 0o077) != 0 {
+        if (st.st_mode & 0o077) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -1390,6 +1384,93 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
             ));
         }
         Ok(())
+    }
+}
+
+/// Create (if absent) and validate a direct child private directory strictly relative to an
+/// already-validated owner-only `root` directory descriptor (`mkdirat` + `openat(..., O_NOFOLLOW)`
+/// + `fstat` mode check, never mutating permissions of existing directories).
+pub fn create_private_child_dir(root: &Path, child_name: &str) -> io::Result<()> {
+    if child_name.is_empty()
+        || child_name.contains('/')
+        || child_name.contains('\\')
+        || child_name == "."
+        || child_name == ".."
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid child directory name: {child_name}"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let c_root = CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "root contains NUL byte"))?;
+        let c_child = CString::new(child_name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "child contains NUL byte"))?;
+        let root_raw = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+        let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut root_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if root_st.st_uid != euid || (root_st.st_mode & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing non-private store root: {}", root.display()),
+            ));
+        }
+
+        let mrc = unsafe { libc::mkdirat(root_fd.as_raw_fd(), c_child.as_ptr(), 0o700) };
+        if mrc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        let child_raw = unsafe {
+            libc::openat(
+                root_fd.as_raw_fd(),
+                c_child.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if child_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut child_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if child_st.st_uid != euid || (child_st.st_mode & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-private store subdirectory: {}/{}",
+                    root.display(),
+                    child_name
+                ),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        create_private_dir_all(&root.join(child_name))
     }
 }
 

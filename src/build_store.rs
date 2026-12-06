@@ -247,11 +247,9 @@ impl BuildStore {
 
     pub fn ensure_layout(&self) -> io::Result<()> {
         platform::create_private_dir_all(&self.root)?;
-        platform::create_private_dir_all(&self.blobs_dir())?;
-        platform::create_private_dir_all(&self.units_dir())?;
-        platform::create_private_dir_all(&self.native_dir())?;
-        platform::create_private_dir_all(&self.quarantine_dir())?;
-        platform::create_private_dir_all(&self.staging_dir())?;
+        for sub in ["blobs", "units", "native", "quarantine", "staging"] {
+            platform::create_private_child_dir(&self.root, sub)?;
+        }
         Ok(())
     }
 
