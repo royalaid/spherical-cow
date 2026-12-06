@@ -274,6 +274,10 @@ struct ParsedRustc {
     links_native_output: bool,
     #[allow(dead_code)]
     target_triple: Option<String>,
+    #[allow(dead_code)]
+    has_debuginfo: bool,
+    #[allow(dead_code)]
+    split_debuginfo: Option<String>,
     has_remap_path_prefix: bool,
     unsupported: bool,
 }
@@ -283,7 +287,7 @@ impl ParsedRustc {
     fn is_apple_target(&self) -> bool {
         match &self.target_triple {
             None => true,
-            Some(t) => t.contains("apple"),
+            Some(t) => !t.ends_with(".json") && t.contains("-apple-"),
         }
     }
 }
@@ -309,6 +313,8 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
     let mut crate_types: Vec<String> = Vec::new();
     let mut is_test_harness = false;
     let mut target_triple: Option<String> = None;
+    let mut has_debuginfo = false;
+    let mut split_debuginfo: Option<String> = None;
     let mut has_remap_path_prefix = false;
     let mut unsupported = false;
 
@@ -381,6 +387,11 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         }
         if a.starts_with("--remap-path-prefix=") {
             has_remap_path_prefix = true;
+            i += 1;
+            continue;
+        }
+        if a == "-g" {
+            has_debuginfo = true;
             i += 1;
             continue;
         }
@@ -488,8 +499,12 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
                     incremental_arg_indices.push(i + 1);
                 } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
                     has_custom_link_args = true;
-                } else if val.starts_with("linker=") {
+                } else if val.starts_with("linker=") || val.starts_with("linker-flavor=") {
                     has_custom_linker = true;
+                } else if let Some(d) = val.strip_prefix("debuginfo=") {
+                    has_debuginfo = !matches!(d, "0" | "none");
+                } else if let Some(sd) = val.strip_prefix("split-debuginfo=") {
+                    split_debuginfo = Some(sd.to_string());
                 } else if val.starts_with("instrument-coverage")
                     || val.starts_with("profile-generate")
                     || val.starts_with("profile-use")
@@ -507,8 +522,12 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
                 incremental_arg_indices.push(i);
             } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
                 has_custom_link_args = true;
-            } else if val.starts_with("linker=") {
+            } else if val.starts_with("linker=") || val.starts_with("linker-flavor=") {
                 has_custom_linker = true;
+            } else if let Some(d) = val.strip_prefix("debuginfo=") {
+                has_debuginfo = !matches!(d, "0" | "none");
+            } else if let Some(sd) = val.strip_prefix("split-debuginfo=") {
+                split_debuginfo = Some(sd.to_string());
             } else if val.starts_with("instrument-coverage")
                 || val.starts_with("profile-generate")
                 || val.starts_with("profile-use")
@@ -550,6 +569,22 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             .iter()
             .any(|t| matches!(t.as_str(), "bin" | "dylib" | "cdylib" | "proc-macro"));
 
+    // On macOS, packed split-debuginfo (explicit `split-debuginfo=packed` or rustc's default when
+    // debuginfo is enabled without `-C split-debuginfo=`) invokes `dsymutil` and emits a `.dSYM`
+    // directory bundle that our regular-file store cannot restore; bypass caching cleanly.
+    #[cfg(target_os = "macos")]
+    {
+        let is_apple = match &target_triple {
+            None => true,
+            Some(t) => !t.ends_with(".json") && t.contains("-apple-"),
+        };
+        let uses_packed_dsym = split_debuginfo.as_deref() == Some("packed")
+            || (has_debuginfo && split_debuginfo.is_none());
+        if !metadata_only && links_native_output && is_apple && uses_packed_dsym {
+            unsupported = true;
+        }
+    }
+
     Some(ParsedRustc {
         is_clippy,
         crate_name,
@@ -566,6 +601,8 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         has_custom_linker,
         links_native_output,
         target_triple,
+        has_debuginfo,
+        split_debuginfo,
         has_remap_path_prefix,
         unsupported,
     })
