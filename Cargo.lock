@@ -1010,7 +1010,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "spherical-cow"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "gix-index",
