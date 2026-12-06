@@ -482,29 +482,53 @@ mod linux {
     }
 
     pub fn btrfs_fs_uuid(path: &Path) -> Option<[u8; 16]> {
-        let file = File::open(path).ok()?;
-        btrfs_fs_uuid_fd(file.as_raw_fd())
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let c = c_path(path).ok()?;
+        let raw = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype != libc::S_IFREG && ftype != libc::S_IFDIR {
+            return None;
+        }
+        btrfs_fs_uuid_fd(fd.as_raw_fd())
     }
 
-    fn extent_device_for_fd(fd: libc::c_int, st_dev: u64) -> super::ExtentDevice {
-        use std::collections::HashMap;
-        use std::sync::{OnceLock, RwLock};
-
-        static DEV_CACHE: OnceLock<RwLock<HashMap<u64, super::ExtentDevice>>> = OnceLock::new();
-        let cache = DEV_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-        if let Ok(guard) = cache.read() {
-            if let Some(&dev) = guard.get(&st_dev) {
-                return dev;
+    pub fn extent_device_for_fd(
+        fd: libc::c_int,
+        st_dev: u64,
+        cache: Option<&super::ExtentDeviceCache>,
+    ) -> super::ExtentDevice {
+        if let Some(c) = cache {
+            if let Ok(guard) = c.btrfs_uuids.read() {
+                if let Some(&uuid) = guard.get(&st_dev) {
+                    return super::ExtentDevice::BtrfsUuid(uuid);
+                }
             }
         }
-        let resolved = match btrfs_fs_uuid_fd(fd) {
-            Some(uuid) => super::ExtentDevice::BtrfsUuid(uuid),
+        match btrfs_fs_uuid_fd(fd) {
+            Some(uuid) => {
+                if let Some(c) = cache {
+                    if let Ok(mut guard) = c.btrfs_uuids.write() {
+                        guard.insert(st_dev, uuid);
+                    }
+                }
+                super::ExtentDevice::BtrfsUuid(uuid)
+            }
             None => super::ExtentDevice::OsDev(st_dev),
-        };
-        if let Ok(mut guard) = cache.write() {
-            guard.insert(st_dev, resolved);
         }
-        resolved
     }
 
     #[repr(C)]
@@ -677,7 +701,10 @@ mod linux {
     /// Distinguishes uncompressed physical ranges, compressed/encoded extents (`FIEMAP_EXTENT_ENCODED`,
     /// where `fe_length` is uncompressed logical length and must not be interval-merged with neighbors),
     /// and inode-private inline/delalloc extents.
-    pub fn file_physical_extents(path: &Path) -> Option<Vec<super::PhysicalExtent>> {
+    pub fn file_physical_extents(
+        path: &Path,
+        cache: Option<&super::ExtentDeviceCache>,
+    ) -> Option<Vec<super::PhysicalExtent>> {
         use std::os::unix::fs::MetadataExt;
 
         const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
@@ -718,7 +745,7 @@ mod linux {
         }
         let dev = meta.dev();
         let ino = meta.ino();
-        let extent_dev = extent_device_for_fd(file.as_raw_fd(), dev);
+        let extent_dev = extent_device_for_fd(file.as_raw_fd(), dev, cache);
 
         let mut out = Vec::new();
         let mut start = 0u64;
@@ -922,7 +949,10 @@ mod macos {
     /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` using `libc::log2phys`
     /// (which matches Darwin's `#pragma pack(4)` ABI layout) so shared `clonefile` blocks are
     /// counted once.
-    pub fn file_physical_extents(path: &Path) -> Option<Vec<super::PhysicalExtent>> {
+    pub fn file_physical_extents(
+        path: &Path,
+        cache: Option<&super::ExtentDeviceCache>,
+    ) -> Option<Vec<super::PhysicalExtent>> {
         use std::os::unix::io::AsRawFd;
 
         let file = fs::File::open(path).ok()?;
@@ -2664,20 +2694,40 @@ pub enum PhysicalExtent {
     },
 }
 
+/// Scan-scoped cache mapping Linux anonymous `st_dev` values to their 16-byte Btrfs filesystem
+/// UUID so `BTRFS_IOC_FS_INFO` runs once per subvolume per scan without retaining stale global
+/// state or caching transient failures.
+#[derive(Default)]
+pub struct ExtentDeviceCache {
+    #[cfg(target_os = "linux")]
+    btrfs_uuids: std::sync::RwLock<std::collections::HashMap<u64, [u8; 16]>>,
+}
+
 /// Return physical extents when supported by the OS/filesystem (Linux `FIEMAP`, macOS
-/// `F_LOG2PHYS_EXT`).
-pub fn file_physical_extents(path: &Path) -> Option<Vec<PhysicalExtent>> {
+/// `F_LOG2PHYS_EXT`), optionally using a scan-scoped `ExtentDeviceCache`.
+pub fn file_physical_extents_cached(
+    path: &Path,
+    cache: Option<&ExtentDeviceCache>,
+) -> Option<Vec<PhysicalExtent>> {
     #[cfg(target_os = "linux")]
     {
-        linux::file_physical_extents(path)
+        linux::file_physical_extents(path, cache)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = cache;
         macos::file_physical_extents(path)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = path;
+        let _ = (path, cache);
         None
     }
+}
+
+/// Return physical extents when supported by the OS/filesystem (Linux `FIEMAP`, macOS
+/// `F_LOG2PHYS_EXT`).
+#[allow(dead_code)]
+pub fn file_physical_extents(path: &Path) -> Option<Vec<PhysicalExtent>> {
+    file_physical_extents_cached(path, None)
 }

@@ -325,7 +325,8 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
         per_root_files.push((root.clone(), files));
     }
 
-    // Query physical extents in parallel across all files.
+    // Query physical extents in parallel across all files with a scan-scoped Btrfs UUID cache.
+    let dev_cache = platform::ExtentDeviceCache::default();
     let queried: Vec<RootExtents> = per_root_files
         .into_iter()
         .map(|(root, files)| {
@@ -333,7 +334,7 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
                 .into_par_iter()
                 .map(|(p, len)| {
                     let exts = if len > 0 {
-                        platform::file_physical_extents(&p)
+                        platform::file_physical_extents_cached(&p, Some(&dev_cache))
                     } else {
                         Some(Vec::new())
                     };

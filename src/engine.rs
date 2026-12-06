@@ -503,21 +503,73 @@ fn wait_past_second(built_sec: u64) {
     }
 }
 
+fn pool_lock_path(bucket: &Path) -> PathBuf {
+    bucket.join(".pool.lock")
+}
+
+fn claim_lock_path(pdir: &Path, slot_id: &str) -> PathBuf {
+    pdir.join(format!(".claim-{slot_id}.lock"))
+}
+
+fn has_active_pool_claim(pdir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(pdir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let sname = name.to_string_lossy();
+        if let Some(slot_id) = sname.strip_prefix(".claimed-") {
+            let lpath = claim_lock_path(pdir, slot_id);
+            match platform::FileLock::lock(&lpath, true) {
+                Ok(Some(_)) => {}
+                // Held by a live checkout (or uncheckable): treat as active.
+                Ok(None) | Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
 fn reap_orphaned_pool_slots(pdir: &Path) {
     let now = SystemTime::now();
     let Ok(rd) = fs::read_dir(pdir) else {
         return;
     };
+    let mut stray_locks: Vec<(String, PathBuf)> = Vec::new();
     for slot in rd.flatten() {
         let name = slot.file_name();
         let sname = name.to_string_lossy();
         if sname.starts_with(".building-") || sname.contains(".trash-") {
             platform::remove_subvol_or_tree(&slot.path());
-        } else if sname.starts_with(".claimed-") {
-            if let Ok(m) = slot.metadata().and_then(|m| m.modified()) {
+        } else if let Some(slot_id) = sname.strip_prefix(".claimed-") {
+            let lpath = claim_lock_path(pdir, slot_id);
+            if lpath.exists() {
+                // New-style claim protected by sibling `.claim-<slot_id>.lock`: if we can acquire
+                // it nonblockingly, no live checkout owns this slot and it can be reaped safely.
+                if let Ok(Some(guard)) = platform::FileLock::lock(&lpath, true) {
+                    platform::remove_subvol_or_tree(&slot.path());
+                    drop(guard);
+                    let _ = fs::remove_file(&lpath);
+                }
+            } else if let Ok(m) = slot.metadata().and_then(|m| m.modified()) {
+                // Legacy pre-v0.3.2 `.claimed-*` without a sibling lock file: reap only after age.
                 if now.duration_since(m).unwrap_or_default().as_secs() > ABANDONED_AGE_SECS {
                     platform::remove_subvol_or_tree(&slot.path());
                 }
+            }
+        } else if let Some(rest) = sname.strip_prefix(".claim-") {
+            if let Some(slot_id) = rest.strip_suffix(".lock") {
+                stray_locks.push((slot_id.to_string(), slot.path()));
+            }
+        }
+    }
+    for (slot_id, lpath) in stray_locks {
+        if !pdir.join(format!("ready-{slot_id}")).exists()
+            && !pdir.join(format!(".claimed-{slot_id}")).exists()
+        {
+            if let Ok(Some(guard)) = platform::FileLock::lock(&lpath, true) {
+                drop(guard);
+                let _ = fs::remove_file(&lpath);
             }
         }
     }
@@ -548,15 +600,15 @@ pub fn fill_pool_for_seed(
 
     let pdir = pool_dir_for(bucket, tree, fp);
     fs::create_dir_all(&pdir)?;
-    let lock_path = pdir.join(".pool.lock");
+    let lock_path = pool_lock_path(bucket);
     let _guard = match platform::FileLock::lock(&lock_path, nonblocking)? {
         Some(g) => g,
         None => return Ok(count_ready_pool_slots(bucket, tree, fp)),
     };
 
-    // Holding the exclusive `.pool.lock` proves no other builder owns a `.building-*` slot in
-    // this pool directory, so any leftover `.building-*` or `.trash-*` entries are orphaned from
-    // a killed refill and can be reaped immediately.
+    // Holding the bucket-level exclusive `.pool.lock` proves no other builder or prune owns a
+    // `.building-*` slot in this pool directory, so any leftover `.building-*` or `.trash-*`
+    // entries are orphaned from a killed refill and can be reaped immediately.
     reap_orphaned_pool_slots(&pdir);
 
     let mut ready = count_ready_pool_slots(bucket, tree, fp);
@@ -617,33 +669,62 @@ pub fn fill_pool_for_seed(
     Ok(ready)
 }
 
-/// Atomically claim a ready pool slot via same-volume `fs::rename` (lock-free).
-fn claim_pool_slot(bucket: &Path, tree: &str, fp: &str) -> Option<(PathBuf, PoolSlotMeta)> {
+struct PoolClaim {
+    dir: PathBuf,
+    meta: PoolSlotMeta,
+    lock_path: PathBuf,
+    guard: Option<platform::FileLock>,
+}
+
+impl PoolClaim {
+    fn release_and_cleanup(mut self) {
+        platform::remove_subvol_or_tree(&self.dir);
+        self.guard.take();
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Atomically claim a ready pool slot via a sibling `.claim-<slot_id>.lock` acquired *before*
+/// renaming `ready-<slot_id>` to `.claimed-<slot_id>`. Because the lock file lives outside the
+/// slot directory, renaming works on Windows as well as Unix and leaves zero race window against
+/// concurrent refill/prune reaping.
+fn claim_pool_slot(bucket: &Path, tree: &str, fp: &str) -> Option<PoolClaim> {
     let pdir = pool_dir_for(bucket, tree, fp);
     let rd = fs::read_dir(&pdir).ok()?;
-    let mut candidates: Vec<PathBuf> = rd
+    let mut candidates: Vec<(String, PathBuf)> = rd
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("ready-"))
-        .map(|e| e.path())
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            let slot_id = s.strip_prefix("ready-")?;
+            Some((slot_id.to_string(), e.path()))
+        })
         .collect();
-    candidates.sort();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for cand in candidates {
-        let claimed = pdir.join(format!(
-            ".claimed-{}-{}",
-            std::process::id(),
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        ));
+    for (slot_id, cand) in candidates {
+        let lock_path = claim_lock_path(&pdir, &slot_id);
+        let Ok(Some(guard)) = platform::FileLock::lock(&lock_path, true) else {
+            continue;
+        };
+        let claimed = pdir.join(format!(".claimed-{slot_id}"));
         if fs::rename(&cand, &claimed).is_ok() {
             if claimed.join("files").is_dir() && claimed.join("index").is_file() {
                 if let Ok(raw) = fs::read_to_string(claimed.join("meta.json")) {
                     if let Ok(meta) = serde_json::from_str::<PoolSlotMeta>(&raw) {
-                        return Some((claimed, meta));
+                        return Some(PoolClaim {
+                            dir: claimed,
+                            meta,
+                            lock_path,
+                            guard: Some(guard),
+                        });
                     }
                 }
             }
             platform::remove_subvol_or_tree(&claimed);
         }
+        drop(guard);
+        let _ = fs::remove_file(&lock_path);
     }
     None
 }
@@ -764,43 +845,41 @@ pub fn prune_bucket(bucket: &Path) {
     for kept in entries.iter().take(KEEP_PER_REPO) {
         keep_keys.insert(format!("{}-{}", kept.tree, kept.fingerprint));
     }
-    for stale in entries.into_iter().skip(KEEP_PER_REPO) {
-        let pdir = pool_dir_for(bucket, &stale.tree, &stale.fingerprint);
-        if pdir.exists() {
-            platform::discard_atomic(&pdir);
+    let stale_entries: Vec<CacheEntry> = entries.into_iter().skip(KEEP_PER_REPO).collect();
+    // Acquire the stable bucket-level `.pool.lock` nonblockingly before touching pool directories
+    // or `.building-*` slots so prune never invalidates a live refill's lock or deletes its work.
+    let pool_guard = platform::FileLock::lock(&pool_lock_path(bucket), true)
+        .ok()
+        .flatten();
+    if pool_guard.is_some() {
+        for stale in &stale_entries {
+            let pdir = pool_dir_for(bucket, &stale.tree, &stale.fingerprint);
+            if pdir.exists() && !has_active_pool_claim(&pdir) {
+                platform::discard_atomic(&pdir);
+            }
         }
+    }
+    for stale in stale_entries {
         platform::discard_atomic(&stale.path);
     }
 
     // Prune orphaned pool dirs and abandoned `.building-*` / `.claimed-*` slots.
-    let pool_root = bucket.join("pool");
-    if let Ok(rd) = fs::read_dir(&pool_root) {
-        for seed_pool in rd.flatten() {
-            let sp_path = seed_pool.path();
-            if !sp_path.is_dir() {
-                continue;
-            }
-            let key = seed_pool.file_name().to_string_lossy().into_owned();
-            if !keep_keys.contains(&key) {
-                platform::discard_atomic(&sp_path);
-                continue;
-            }
-            if let Ok(slots) = fs::read_dir(&sp_path) {
-                for slot in slots.flatten() {
-                    let sname = slot.file_name().to_string_lossy().into_owned();
-                    if sname.starts_with(".building-")
-                        || sname.starts_with(".claimed-")
-                        || sname.contains(".trash-")
-                    {
-                        if let Ok(m) = slot.metadata().and_then(|m| m.modified()) {
-                            if now.duration_since(m).unwrap_or_default().as_secs()
-                                > ABANDONED_AGE_SECS
-                            {
-                                platform::remove_subvol_or_tree(&slot.path());
-                            }
-                        }
-                    }
+    if let Some(_pg) = pool_guard {
+        let pool_root = bucket.join("pool");
+        if let Ok(rd) = fs::read_dir(&pool_root) {
+            for seed_pool in rd.flatten() {
+                let sp_path = seed_pool.path();
+                if !sp_path.is_dir() {
+                    continue;
                 }
+                let key = seed_pool.file_name().to_string_lossy().into_owned();
+                if !keep_keys.contains(&key) {
+                    if !has_active_pool_claim(&sp_path) {
+                        platform::discard_atomic(&sp_path);
+                    }
+                    continue;
+                }
+                reap_orphaned_pool_slots(&sp_path);
             }
         }
     }
@@ -1489,12 +1568,11 @@ pub fn add_worktree(repo: &Path, dest: &Path, opts: &AddOptions) -> io::Result<A
                 wait_past_second(base.meta.built_sec);
                 platform::touch_mtime_now(&target_index);
             }
-        } else if let Some((claimed_dir, slot_meta)) =
-            claim_pool_slot(&desc.bucket, &base.tree, &fp)
-        {
+        } else if let Some(claim) = claim_pool_slot(&desc.bucket, &base.tree, &fp) {
             // macOS APFS / Windows ReFS O(1) pre-cloned pool checkout!
-            let claimed_files = claimed_dir.join("files");
-            let claimed_index = claimed_dir.join("index");
+            let claimed_files = claim.dir.join("files");
+            let claimed_index = claim.dir.join("index");
+            let slot_built_sec = claim.meta.built_sec;
             let swap_res = (|| -> io::Result<()> {
                 fs::write(claimed_files.join(".git"), &dotgit_bytes)?;
                 fs::remove_file(actual_target.join(".git"))?;
@@ -1511,13 +1589,13 @@ pub fn add_worktree(repo: &Path, dest: &Path, opts: &AddOptions) -> io::Result<A
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                if idx_mtime <= slot_meta.built_sec {
-                    wait_past_second(slot_meta.built_sec);
+                if idx_mtime <= slot_built_sec {
+                    wait_past_second(slot_built_sec);
                     platform::touch_mtime_now(&target_index);
                 }
                 Ok(())
             })();
-            platform::remove_subvol_or_tree(&claimed_dir);
+            claim.release_and_cleanup();
             swap_res?;
             used_pool = true;
             need_pool_refill = true;
@@ -1931,24 +2009,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reap_orphaned_pool_slots_cleans_building_and_preserves_ready() {
+    fn reap_orphaned_pool_slots_protects_live_claims_and_reaps_abandoned() {
         let td = tempfile::tempdir().unwrap();
         let pdir = td.path();
         let building = pdir.join(".building-deadbeef01");
         let trash = pdir.join("ready-abc.trash-0123456789");
         let ready = pdir.join("ready-keepme0001");
-        let claimed = pdir.join(".claimed-1234-abcd1234");
+        let live_claimed = pdir.join(".claimed-live000001");
+        let dead_claimed = pdir.join(".claimed-dead000002");
+
         fs::create_dir_all(building.join("files")).unwrap();
         fs::write(building.join("files").join("a.txt"), "x").unwrap();
         fs::create_dir_all(&trash).unwrap();
         fs::create_dir_all(ready.join("files")).unwrap();
-        fs::create_dir_all(claimed.join("files")).unwrap();
+        fs::create_dir_all(live_claimed.join("files")).unwrap();
+        fs::create_dir_all(dead_claimed.join("files")).unwrap();
 
+        // Hold an active claim lock on `live000001`, and leave an unlocked lock on `dead000002`.
+        let live_lock = claim_lock_path(pdir, "live000001");
+        let dead_lock = claim_lock_path(pdir, "dead000002");
+        let live_guard = platform::FileLock::lock(&live_lock, true)
+            .unwrap()
+            .expect("acquire live claim lock");
+        let dead_guard = platform::FileLock::lock(&dead_lock, true)
+            .unwrap()
+            .expect("acquire dead claim lock");
+        drop(dead_guard);
+
+        assert!(has_active_pool_claim(pdir));
         reap_orphaned_pool_slots(pdir);
 
         assert!(!building.exists(), "orphaned .building-* must be removed");
         assert!(!trash.exists(), "orphaned .trash-* must be removed");
         assert!(ready.exists(), "ready-* slot must be preserved");
-        assert!(claimed.exists(), "fresh .claimed-* slot must be preserved");
+        assert!(
+            live_claimed.exists(),
+            "actively locked .claimed-* slot must never be reaped"
+        );
+        assert!(
+            !dead_claimed.exists(),
+            "unlocked .claimed-* slot with sibling lock must be reaped"
+        );
+        assert!(!dead_lock.exists(), "reaped claim lock file must be removed");
+
+        // Once the live claim releases its lock, a subsequent reap cleans it up too.
+        drop(live_guard);
+        assert!(!has_active_pool_claim(pdir));
+        reap_orphaned_pool_slots(pdir);
+        assert!(!live_claimed.exists());
+        assert!(!live_lock.exists());
     }
 }

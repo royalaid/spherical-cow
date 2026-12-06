@@ -293,6 +293,19 @@ fn cow_exact_hit_delta_hit_t3_layout_and_copy_ignored() {
             jp["cache_dir"], jn["cache_dir"],
             "nested Btrfs subvolume must share the parent filesystem cache_dir"
         );
+
+        // Verify `status --target-dir <fifo>` on Btrfs does not block waiting for a FIFO writer.
+        let fifo = root.join("probe.fifo");
+        let mkfifo = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(mkfifo.success());
+        let st_fifo = Command::new(bin())
+            .args(["status", "--target-dir"])
+            .arg(&fifo)
+            .env_remove("GIT_COW_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert!(st_fifo.status.success());
+        let _ = fs::remove_file(&fifo);
     }
 
     // 3. Test T3 worktreeLayout.remove + idempotent re-creation when branch already exists.
