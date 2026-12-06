@@ -357,18 +357,18 @@ impl BuildStore {
         Ok((sha, size))
     }
 
-    /// Stage a CoW-cloned copy of a store blob relative to an open validated parent directory
-    /// handle beneath `out_root` (`SafeParentDir`), verify exact size + SHA-256 on the staged open
-    /// handle, and atomically publish into `dst` via `renameat`. Returns `Ok(Some(PublishedHandle))`
-    /// on verified restore (for TOCTOU-free rollback cleanup), `Ok(None)` on miss/corruption.
-    pub fn restore_blob_to_file(
+    /// Stage and verify a CoW-cloned copy of a store blob relative to an open validated parent
+    /// directory handle beneath `out_root` (`SafeParentDir`), without touching the destination
+    /// leaf yet. Call `.publish()` on the returned `StagedFile` once all unit outputs are staged
+    /// and verified.
+    pub fn stage_blob_for_file(
         &self,
         sha: &str,
         expected_size: u64,
         out_root: &Path,
         dst: &Path,
         executable: bool,
-    ) -> io::Result<Option<platform::PublishedHandle>> {
+    ) -> io::Result<Option<platform::StagedFile>> {
         let (out_parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
         let Ok(blob) = self.blob_path(sha) else {
             return Ok(None);
@@ -386,7 +386,7 @@ impl BuildStore {
             return Ok(None);
         };
 
-        match out_parent.clone_verify_and_publish(
+        match out_parent.stage_clone_verified(
             &blob,
             blob_file,
             &leaf,
@@ -394,9 +394,9 @@ impl BuildStore {
             expected_size,
             executable,
         ) {
-            Ok(Some(handle)) => {
+            Ok(Some(staged)) => {
                 let _ = blob_parent.touch_leaf_mtime(&blob_leaf);
-                Ok(Some(handle))
+                Ok(Some(staged))
             }
             Ok(None) => {
                 if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
@@ -406,6 +406,23 @@ impl BuildStore {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Stage, verify, and atomically publish a single store blob into `dst` beneath `out_root`.
+    pub fn restore_blob_to_file(
+        &self,
+        sha: &str,
+        expected_size: u64,
+        out_root: &Path,
+        dst: &Path,
+        executable: bool,
+    ) -> io::Result<bool> {
+        let Some(staged) =
+            self.stage_blob_for_file(sha, expected_size, out_root, dst, executable)?
+        else {
+            return Ok(false);
+        };
+        staged.publish()
     }
 
     pub fn read_blob_verified(&self, sha: &str, expected_size: u64) -> Option<Vec<u8>> {

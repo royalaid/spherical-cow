@@ -1389,28 +1389,100 @@ pub struct SafeParentDir {
     dir_path: PathBuf,
 }
 
-/// Handle to a published file inside a validated `SafeParentDir`, pinning its file identity
-/// (`(dev, ino)` on Unix) so rollback cleanup only unlinks the exact published file and never
-/// removes a concurrent replacement.
-pub struct PublishedHandle {
+/// A staged, verified temporary file inside a validated `SafeParentDir`, keeping its open file
+/// descriptor pinned until `publish()` completes. Dropping an unpublished `StagedFile` removes
+/// only its own private temp file (never touching any destination leaf).
+pub struct StagedFile {
     parent: SafeParentDir,
+    tmp_name: String,
     leaf: String,
+    #[cfg(unix)]
+    file: Option<File>,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    published: bool,
 }
 
-impl PublishedHandle {
-    pub fn unlink(&self) {
+impl StagedFile {
+    /// Atomically rename the staged file into `leaf` while keeping its descriptor open so the
+    /// inode stays pinned, verifying `nlink == 1` and `(dev, ino)` both before and after
+    /// `renameat`. Returns `Ok(true)` only when the verified inode is confirmed at `leaf`.
+    pub fn publish(mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
-            self.parent
-                .unlink_leaf_if_identity(&self.leaf, self.dev, self.ino);
+            use std::ffi::CString;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+
+            let c_tmp = CString::new(self.tmp_name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
+            })?;
+            let c_leaf = CString::new(self.leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL")
+            })?;
+
+            let Some(f) = self.file.as_ref() else {
+                return Ok(false);
+            };
+            let pre_meta = f.metadata()?;
+            if pre_meta.nlink() != 1
+                || self.parent.stat_leaf_identity(&self.tmp_name).ok()
+                    != Some((self.dev, self.ino))
+            {
+                return Ok(false);
+            }
+
+            let rc = unsafe {
+                libc::renameat(
+                    self.parent.dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.parent.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Temp entry is now moved; never unlink `leaf` on drop.
+            self.published = true;
+
+            let post_meta = f.metadata()?;
+            let ok = post_meta.nlink() == 1
+                && self.parent.stat_leaf_identity(&self.leaf).ok() == Some((self.dev, self.ino));
+            Ok(ok)
         }
+
         #[cfg(not(unix))]
         {
-            self.parent.unlink_leaf(&self.leaf);
+            let tmp_path = self.parent.dir_path.join(&self.tmp_name);
+            let dst_path = self.parent.dir_path.join(&self.leaf);
+            if fs::rename(&tmp_path, &dst_path).is_err() {
+                let _ = fs::remove_file(&dst_path);
+                fs::rename(&tmp_path, &dst_path)?;
+            }
+            self.published = true;
+            Ok(true)
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            #[cfg(unix)]
+            {
+                // Keep `self.file` open while verifying & unlinking our own temp entry so the
+                // inode cannot be recycled during cleanup.
+                self.parent
+                    .unlink_leaf_if_identity(&self.tmp_name, self.dev, self.ino);
+                self.file = None;
+            }
+            #[cfg(not(unix))]
+            {
+                self.parent.unlink_leaf(&self.tmp_name);
+            }
         }
     }
 }
@@ -1752,10 +1824,10 @@ impl SafeParentDir {
         }
     }
 
-    /// Atomically write `bytes` into `leaf` relative to this validated directory handle, keeping
-    /// the staged descriptor open across `renameat` to verify published inode identity and
-    /// returning a `PublishedHandle` pinned to `(dev, ino)` for safe rollback cleanup.
-    pub fn write_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<PublishedHandle> {
+    /// Stage `bytes` into a private temporary file relative to this validated directory handle
+    /// (respecting the process `umask` on Unix without `fchmod` overrides) and return a
+    /// `StagedFile` ready for atomic `publish()`.
+    pub fn stage_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<StagedFile> {
         use std::io::Write as _;
 
         self.reject_symlink_or_dir_leaf(leaf)?;
@@ -1774,104 +1846,84 @@ impl SafeParentDir {
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
             })?;
-            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL")
-            })?;
+            // Mode 0o666 is masked by the process umask by the kernel (never widening permissions).
             let fd = unsafe {
                 libc::openat(
                     self.dir_fd.as_raw_fd(),
                     c_tmp.as_ptr(),
                     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
+                    0o666 as libc::c_uint,
                 )
             };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
             let mut f = unsafe { File::from_raw_fd(fd) };
-            if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
-                drop(f);
-                self.unlink_leaf(&tmp_name);
-                return Err(e);
-            }
             let meta = match f.metadata() {
-                Ok(m) => m,
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    drop(f);
+                    self.unlink_leaf(&tmp_name);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "staged temp is not a regular file",
+                    ));
+                }
                 Err(e) => {
                     drop(f);
                     self.unlink_leaf(&tmp_name);
                     return Err(e);
                 }
             };
-            let (expected_dev, expected_ino) = (meta.dev(), meta.ino());
-            let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o644) };
-
-            // Keep `f` open across `renameat` so its inode cannot be recycled while we verify
-            // both the staged entry before rename and the published leaf after rename.
-            if self.stat_leaf_identity(&tmp_name).ok() != Some((expected_dev, expected_ino)) {
+            let (dev, ino) = (meta.dev(), meta.ino());
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+                self.unlink_leaf_if_identity(&tmp_name, dev, ino);
                 drop(f);
-                self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
-                return Err(io::Error::other("staged temp entry replaced before publish"));
+                return Err(e);
             }
-            let rc = unsafe {
-                libc::renameat(
-                    self.dir_fd.as_raw_fd(),
-                    c_tmp.as_ptr(),
-                    self.dir_fd.as_raw_fd(),
-                    c_leaf.as_ptr(),
-                )
-            };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                drop(f);
-                self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
-                return Err(err);
-            }
-            if self.stat_leaf_identity(leaf).ok() != Some((expected_dev, expected_ino)) {
-                drop(f);
-                return Err(io::Error::other("published leaf identity mismatch after rename"));
-            }
-            drop(f);
-            Ok(PublishedHandle {
+            Ok(StagedFile {
                 parent: self,
+                tmp_name,
                 leaf: leaf.to_string(),
-                dev: expected_dev,
-                ino: expected_ino,
+                file: Some(f),
+                dev,
+                ino,
+                published: false,
             })
         }
 
         #[cfg(not(unix))]
         {
             let tmp_path = self.dir_path.join(&tmp_name);
-            let dst_path = self.dir_path.join(leaf);
-            {
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)?;
-                f.write_all(bytes)?;
-                f.flush()?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
             }
-            if fs::rename(&tmp_path, &dst_path).is_err() {
-                let _ = fs::remove_file(&dst_path);
-                if let Err(e) = fs::rename(&tmp_path, &dst_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-            }
-            Ok(PublishedHandle {
+            Ok(StagedFile {
                 parent: self,
+                tmp_name,
                 leaf: leaf.to_string(),
+                published: false,
             })
         }
     }
 
+    /// Atomically stage and publish `bytes` into `leaf` relative to this validated directory handle.
+    pub fn write_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.stage_atomic_bytes(leaf, bytes)?.publish()
+    }
+
     /// Stage a CoW-cloned copy of `src_file` into a private temp file relative to this validated
-    /// directory handle, verify its exact SHA-256 + byte length on the staged open handle, keep
-    /// the verified descriptor open across `renameat` to confirm published inode identity, and
-    /// return a `PublishedHandle` pinned to `(dev, ino)` for rollback cleanup.
-    /// Returns `Ok(Some(PublishedHandle))` on verified publish, `Ok(None)` on hash/size/identity
-    /// mismatch (never exposing unverified bytes as a cache hit).
-    pub fn clone_verify_and_publish(
+    /// directory handle, verify its exact SHA-256 + byte length directly on the open staged handle,
+    /// and return `Ok(Some(StagedFile))` ready for atomic `publish()` (keeping the verified fd
+    /// pinned until publication completes). Uses owner-only (`0600`/`0700`) or umask-masked modes
+    /// so restrictive umasks are never widened.
+    pub fn stage_clone_verified(
         self,
         src_path: &Path,
         mut src_file: File,
@@ -1879,7 +1931,7 @@ impl SafeParentDir {
         expected_sha: &str,
         expected_size: u64,
         executable: bool,
-    ) -> io::Result<Option<PublishedHandle>> {
+    ) -> io::Result<Option<StagedFile>> {
         use sha2::{Digest, Sha256};
         use std::io::{Read as _, Seek as _, SeekFrom};
 
@@ -1900,13 +1952,15 @@ impl SafeParentDir {
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
             })?;
-            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL")
-            })?;
-            let final_mode: libc::mode_t = if executable { 0o755 } else { 0o644 };
+            // Kernel applies process umask to 0o777/0o666 on openat; on macOS fclonefileat
+            // inherits owner-only 0o600 from the store blob and only sets owner +x (0o700) when
+            // executable, never widening group/other permissions.
+            let create_mode: libc::c_uint = if executable { 0o777 } else { 0o666 };
 
             #[allow(unused_mut)]
             let mut staged_file: Option<File> = None;
+            #[allow(unused_mut)]
+            let mut used_fclonefile = false;
 
             #[cfg(target_os = "macos")]
             {
@@ -1930,6 +1984,7 @@ impl SafeParentDir {
                     };
                     if fd >= 0 {
                         staged_file = Some(unsafe { File::from_raw_fd(fd) });
+                        used_fclonefile = true;
                     } else {
                         self.unlink_leaf(&tmp_name);
                     }
@@ -1948,7 +2003,7 @@ impl SafeParentDir {
                                 | libc::O_EXCL
                                 | libc::O_NOFOLLOW
                                 | libc::O_CLOEXEC,
-                            0o600 as libc::c_uint,
+                            create_mode,
                         )
                     };
                     if fd < 0 {
@@ -2006,8 +2061,8 @@ impl SafeParentDir {
                         total += n as u64;
                     }
                     Err(e) => {
-                        drop(staged);
                         self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
+                        drop(staged);
                         return Err(e);
                     }
                 }
@@ -2019,49 +2074,26 @@ impl SafeParentDir {
                 let _ = write!(&mut actual_sha, "{b:02x}");
             }
             if total != expected_size || actual_sha != expected_sha {
-                drop(staged);
                 self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
+                drop(staged);
                 return Ok(None);
             }
 
-            let _ = unsafe { libc::fchmod(staged.as_raw_fd(), final_mode) };
-
-            // Keep `staged` open across `renameat` so its inode stays pinned and verify that the
-            // staging entry before rename and the published leaf after rename both refer to the
-            // exact verified `(dev, ino)` with `nlink == 1`.
-            let post_meta = staged.metadata()?;
-            if post_meta.nlink() != 1
-                || self.stat_leaf_identity(&tmp_name).ok() != Some((expected_dev, expected_ino))
-            {
-                drop(staged);
-                self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
-                return Ok(None);
+            if used_fclonefile && executable {
+                // Store blobs are 0o600; grant only owner execute bit (0o700) without widening
+                // group or world permissions.
+                let cur_mode = (staged_meta.mode() & 0o777) as libc::mode_t;
+                let _ = unsafe { libc::fchmod(staged.as_raw_fd(), cur_mode | 0o100) };
             }
 
-            let rc = unsafe {
-                libc::renameat(
-                    self.dir_fd.as_raw_fd(),
-                    c_tmp.as_ptr(),
-                    self.dir_fd.as_raw_fd(),
-                    c_leaf.as_ptr(),
-                )
-            };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                drop(staged);
-                self.unlink_leaf_if_identity(&tmp_name, expected_dev, expected_ino);
-                return Err(err);
-            }
-            if self.stat_leaf_identity(leaf).ok() != Some((expected_dev, expected_ino)) {
-                drop(staged);
-                return Ok(None);
-            }
-            drop(staged);
-            Ok(Some(PublishedHandle {
+            Ok(Some(StagedFile {
                 parent: self,
+                tmp_name,
                 leaf: leaf.to_string(),
+                file: Some(staged),
                 dev: expected_dev,
                 ino: expected_ino,
+                published: false,
             }))
         }
 
@@ -2069,7 +2101,6 @@ impl SafeParentDir {
         {
             let _ = (src_file, executable);
             let tmp_path = self.dir_path.join(&tmp_name);
-            let dst_path = self.dir_path.join(leaf);
             if cow_clone_file(src_path, &tmp_path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
                 return Ok(None);
@@ -2109,16 +2140,11 @@ impl SafeParentDir {
                 let _ = fs::remove_file(&tmp_path);
                 return Ok(None);
             }
-            if fs::rename(&tmp_path, &dst_path).is_err() {
-                let _ = fs::remove_file(&dst_path);
-                if let Err(e) = fs::rename(&tmp_path, &dst_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-            }
-            Ok(Some(PublishedHandle {
+            Ok(Some(StagedFile {
                 parent: self,
+                tmp_name,
                 leaf: leaf.to_string(),
+                published: false,
             }))
         }
     }

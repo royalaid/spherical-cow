@@ -623,11 +623,16 @@ fn sidecar_id_path(artifact: &Path) -> Option<PathBuf> {
     Some(parent.join(".cow-ids").join(format!("{name}.id")))
 }
 
-fn write_file_atomic_nofollow(
+fn stage_file_atomic_nofollow(
     out_root: &Path,
     dst: &Path,
     bytes: &[u8],
-) -> io::Result<platform::PublishedHandle> {
+) -> io::Result<platform::StagedFile> {
+    let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
+    parent.stage_atomic_bytes(&leaf, bytes)
+}
+
+fn write_file_atomic_nofollow(out_root: &Path, dst: &Path, bytes: &[u8]) -> io::Result<bool> {
     let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
     parent.write_atomic_bytes(&leaf, bytes)
 }
@@ -2069,7 +2074,10 @@ fn restore_unit_outputs(
         return false;
     }
 
-    let mut restored_handles: Vec<platform::PublishedHandle> =
+    // Two-phase restore: stage & verify ALL outputs into private temp files before publishing any
+    // destination leaf. If any item misses or fails verification, dropping `staged` unlinks only
+    // our own private temp files and never touches or unlinks any destination leaf.
+    let mut staged: Vec<(platform::StagedFile, PathBuf, Option<String>)> =
         Vec::with_capacity(manifest.outputs.len());
     let unit_id_tag = format!("{}-{}", manifest.base_key, manifest.input_hash);
 
@@ -2077,7 +2085,6 @@ fn restore_unit_outputs(
         let dst = out_dir.join(&item.rel_path);
         if item.is_dep_info {
             let Some(raw) = store.read_blob_verified(&item.sha256, item.size) else {
-                cleanup_partial(&restored_handles);
                 return false;
             };
             let text = String::from_utf8_lossy(&raw);
@@ -2089,31 +2096,31 @@ fn restore_unit_outputs(
                 build_out_dir,
                 crate_name,
             );
-            let Ok(handle) = write_file_atomic_nofollow(out_dir, &dst, expanded.as_bytes()) else {
-                cleanup_partial(&restored_handles);
+            let Ok(sf) = stage_file_atomic_nofollow(out_dir, &dst, expanded.as_bytes()) else {
                 return false;
             };
-            restored_handles.push(handle);
+            staged.push((sf, dst, None));
         } else {
-            let Some(handle) = store
-                .restore_blob_to_file(&item.sha256, item.size, out_dir, &dst, item.executable)
+            let Some(sf) = store
+                .stage_blob_for_file(&item.sha256, item.size, out_dir, &dst, item.executable)
                 .ok()
                 .flatten()
             else {
-                cleanup_partial(&restored_handles);
                 return false;
             };
-            write_sidecar_id(out_dir, &dst, &unit_id_tag, &item.sha256);
-            restored_handles.push(handle);
+            staged.push((sf, dst, Some(item.sha256.clone())));
+        }
+    }
+
+    for (sf, dst, maybe_sha) in staged {
+        if !sf.publish().unwrap_or(false) {
+            return false;
+        }
+        if let Some(sha) = maybe_sha {
+            write_sidecar_id(out_dir, &dst, &unit_id_tag, &sha);
         }
     }
     true
-}
-
-fn cleanup_partial(handles: &[platform::PublishedHandle]) {
-    for h in handles {
-        h.unlink();
-    }
 }
 
 fn is_file_executable(path: &Path) -> bool {
