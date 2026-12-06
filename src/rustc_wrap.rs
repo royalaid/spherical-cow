@@ -390,8 +390,12 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
-        if matches!(a, "-g" | "-gO" | "-Og") {
+        if a == "-g" {
             has_debuginfo = true;
+            i += 1;
+            continue;
+        }
+        if a == "-O" {
             i += 1;
             continue;
         }
@@ -515,9 +519,11 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
                         }
                     }
                     "incremental" => {
-                        incremental_arg_indices.push(i);
-                        if separate {
-                            incremental_arg_indices.push(i + 1);
+                        if opt_val.is_some() {
+                            incremental_arg_indices.push(i);
+                            if separate {
+                                incremental_arg_indices.push(i + 1);
+                            }
                         }
                     }
                     "link-arg" | "link-args" => {
@@ -558,6 +564,19 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             }
             i += 1;
             continue;
+        }
+        // Any combined short-option cluster not explicitly handled above (e.g. `-gO`, `-OgC...`,
+        // `-OCdebuginfo=2`) passes straight through to stock rustc so flags like `-g` or `-C`
+        // tucked inside a cluster can never bypass our guards.
+        if a.starts_with('-')
+            && !a.starts_with("--")
+            && a.len() > 2
+            && !matches!(
+                a.as_bytes()[1],
+                b'A' | b'W' | b'D' | b'F' | b'Z' | b'L' | b'l' | b'C' | b'o'
+            )
+        {
+            unsupported = true;
         }
         i += 1;
     }
