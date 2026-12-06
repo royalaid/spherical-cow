@@ -141,16 +141,24 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Configure a child command for hidden, detached background execution.
-/// On Windows this sets `CREATE_NO_WINDOW` and redirects stdio to null so no console flashes.
+/// On Unix this moves the child into its own process group so parent process-group teardown
+/// (e.g. after `cow-wt t3-create` exits) does not kill background `refill-pool` / `warm-one`.
+/// On Windows this sets `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and redirects stdio to null.
 pub fn configure_background_cmd(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 }
 
@@ -451,6 +459,53 @@ mod linux {
     use std::path::Path;
 
     pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+    /// Linux `BTRFS_IOC_FS_INFO` (`_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` = 1024 bytes).
+    /// Returns the 16-byte filesystem UUID at offset `16..32`, which is identical across all
+    /// subvolumes of the same Btrfs filesystem (unlike `statfs().f_fsid`, which Btrfs XORs with
+    /// each subvolume's `root_id`, and unlike `st_dev`, which is anonymous per subvolume).
+    const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941f;
+
+    #[repr(C, align(8))]
+    struct BtrfsFsInfoArgs {
+        raw: [u8; 1024],
+    }
+
+    pub fn btrfs_fs_uuid_fd(fd: libc::c_int) -> Option<[u8; 16]> {
+        let mut args = BtrfsFsInfoArgs { raw: [0u8; 1024] };
+        let rc = unsafe { libc::ioctl(fd, BTRFS_IOC_FS_INFO as _, &mut args) };
+        if rc != 0 {
+            return None;
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&args.raw[16..32]);
+        Some(uuid)
+    }
+
+    pub fn btrfs_fs_uuid(path: &Path) -> Option<[u8; 16]> {
+        let file = File::open(path).ok()?;
+        btrfs_fs_uuid_fd(file.as_raw_fd())
+    }
+
+    fn extent_device_for_fd(fd: libc::c_int, st_dev: u64) -> super::ExtentDevice {
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+
+        static DEV_CACHE: OnceLock<RwLock<HashMap<u64, super::ExtentDevice>>> = OnceLock::new();
+        let cache = DEV_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(guard) = cache.read() {
+            if let Some(&dev) = guard.get(&st_dev) {
+                return dev;
+            }
+        }
+        let resolved = match btrfs_fs_uuid_fd(fd) {
+            Some(uuid) => super::ExtentDevice::BtrfsUuid(uuid),
+            None => super::ExtentDevice::OsDev(st_dev),
+        };
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(st_dev, resolved);
+        }
+        resolved
+    }
 
     #[repr(C)]
     struct QgroupInherit {
@@ -513,30 +568,43 @@ mod linux {
 
     pub fn same_btrfs_fs(a: &Path, b: &Path) -> bool {
         match (statfs_id(a), statfs_id(b)) {
-            (Ok(ia), Ok(ib)) => {
-                ia.f_type == BTRFS_SUPER_MAGIC
-                    && ib.f_type == BTRFS_SUPER_MAGIC
-                    && ia.fsid == ib.fsid
+            (Ok(ia), Ok(ib))
+                if ia.f_type == BTRFS_SUPER_MAGIC && ib.f_type == BTRFS_SUPER_MAGIC =>
+            {
+                if let (Some(ua), Some(ub)) = (btrfs_fs_uuid(a), btrfs_fs_uuid(b)) {
+                    ua == ub
+                } else {
+                    ia.fsid == ib.fsid
+                }
             }
             _ => false,
         }
     }
 
     /// Find the mount root of the Btrfs filesystem containing `path` by walking ancestors while
-    /// `statfs_id().fsid` remains identical.
+    /// they belong to the same Btrfs filesystem UUID (never stopping at nested subvolume roots).
     pub fn btrfs_mount_point(path: &Path) -> Option<std::path::PathBuf> {
         let base = statfs_id(path).ok()?;
         if base.f_type != BTRFS_SUPER_MAGIC {
             return None;
         }
+        let base_uuid = btrfs_fs_uuid(path);
         let mut cur = path.to_path_buf();
         while let Some(parent) = cur.parent() {
             if parent == cur {
                 break;
             }
             match statfs_id(parent) {
-                Ok(pid) if pid.f_type == BTRFS_SUPER_MAGIC && pid.fsid == base.fsid => {
-                    cur = parent.to_path_buf();
+                Ok(pid) if pid.f_type == BTRFS_SUPER_MAGIC => {
+                    let same = match (base_uuid, btrfs_fs_uuid(parent)) {
+                        (Some(u1), Some(u2)) => u1 == u2,
+                        _ => pid.fsid == base.fsid,
+                    };
+                    if same {
+                        cur = parent.to_path_buf();
+                    } else {
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -650,6 +718,7 @@ mod linux {
         }
         let dev = meta.dev();
         let ino = meta.ino();
+        let extent_dev = extent_device_for_fd(file.as_raw_fd(), dev);
 
         let mut out = Vec::new();
         let mut start = 0u64;
@@ -689,13 +758,13 @@ mod linux {
                     });
                 } else if (ext.fe_flags & FIEMAP_EXTENT_ENCODED) != 0 {
                     out.push(super::PhysicalExtent::Encoded {
-                        dev,
+                        dev: extent_dev,
                         phys: ext.fe_physical,
                         len: ext.fe_length,
                     });
                 } else {
                     out.push(super::PhysicalExtent::Range {
-                        dev,
+                        dev: extent_dev,
                         start: ext.fe_physical,
                         len: ext.fe_length,
                     });
@@ -879,7 +948,7 @@ mod macos {
             let contig = l2p.l2p_contigbytes as u64;
             if l2p.l2p_devoffset >= 0 {
                 out.push(super::PhysicalExtent::Range {
-                    dev,
+                    dev: super::ExtentDevice::OsDev(dev),
                     start: l2p.l2p_devoffset as u64,
                     len: contig,
                 });
@@ -2557,16 +2626,34 @@ impl SafeParentDir {
     }
 }
 
+/// Device/filesystem key for physical extent deduplication.
+/// On Linux Btrfs, every subvolume receives its own anonymous `st_dev`, so physical extents
+/// shared across subvolume snapshots must be bucketed by the 16-byte Btrfs filesystem UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(dead_code)]
+pub enum ExtentDevice {
+    OsDev(u64),
+    BtrfsUuid([u8; 16]),
+}
+
 /// Physical extent record returned by OS extent-mapping queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum PhysicalExtent {
-    /// Uncompressed physical extent `[start, start + len)` on device `dev` (safe for interval union).
-    Range { dev: u64, start: u64, len: u64 },
+    /// Uncompressed physical extent `[start, start + len)` on `dev` (safe for interval union).
+    Range {
+        dev: ExtentDevice,
+        start: u64,
+        len: u64,
+    },
     /// Compressed/encoded extent (e.g. Linux Btrfs `FIEMAP_EXTENT_ENCODED`) where `phys` is the
     /// physical disk offset and `len` is the uncompressed logical length; must be deduplicated by
     /// `(dev, phys)` identity rather than interval-merged with neighbors.
-    Encoded { dev: u64, phys: u64, len: u64 },
+    Encoded {
+        dev: ExtentDevice,
+        phys: u64,
+        len: u64,
+    },
     /// Inode-private inline or delayed-allocation extent keyed by `(dev, ino, logical)` so
     /// hardlinks to the same inode are deduplicated while distinct inodes are never merged.
     Private {

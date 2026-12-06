@@ -219,19 +219,80 @@ fn cow_exact_hit_delta_hit_t3_layout_and_copy_ignored() {
 
     #[cfg(target_os = "linux")]
     {
-        let du = Command::new("btrfs")
-            .args(["filesystem", "du", "-s", "--raw"])
-            .arg(t3_wt.join("d0/f0.dat"))
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fs::metadata(&t3_wt).unwrap().ino(),
+            256,
+            "root worktree must be a Btrfs subvolume"
+        );
+        assert_eq!(
+            fs::metadata(&nested_wt).unwrap().ino(),
+            256,
+            "nested worktree inside a Btrfs subvolume must also be a Btrfs subvolume"
+        );
+        for sample in [t3_wt.join("d0/f0.dat"), nested_wt.join("d0/f0.dat")] {
+            let du = Command::new("btrfs")
+                .args(["filesystem", "du", "-s", "--raw"])
+                .arg(&sample)
+                .output()
+                .unwrap();
+            assert!(du.status.success());
+            let du_line = String::from_utf8_lossy(&du.stdout)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .to_string();
+            let cols: Vec<&str> = du_line.split_whitespace().collect();
+            assert_eq!(
+                cols[1],
+                "0",
+                "expected 0 exclusive bytes for {}: {du_line}",
+                sample.display()
+            );
+        }
+
+        // Verify `cow-wt du` deduplicates extents across distinct Btrfs subvolumes (same FS UUID,
+        // different anonymous st_dev per subvolume).
+        let cow_du_out = Command::new(bin())
+            .args(["du"])
+            .arg(&t3_wt)
+            .arg(&cache)
             .output()
             .unwrap();
-        assert!(du.status.success());
-        let du_line = String::from_utf8_lossy(&du.stdout)
-            .lines()
-            .nth(1)
-            .unwrap()
-            .to_string();
-        let cols: Vec<&str> = du_line.split_whitespace().collect();
-        assert_eq!(cols[1], "0", "expected 0 exclusive bytes: {du_line}");
+        assert!(
+            cow_du_out.status.success(),
+            "cow-wt du failed: {}",
+            String::from_utf8_lossy(&cow_du_out.stderr)
+        );
+        let du_json: serde_json::Value = serde_json::from_slice(&cow_du_out.stdout).unwrap();
+        assert_eq!(du_json["extent_accounting"], "fiemap");
+        let savings_pct = du_json["savings_pct"].as_f64().unwrap_or(0.0);
+        assert!(
+            savings_pct > 25.0,
+            "expected cross-subvolume Btrfs CoW savings > 25%, got {du_json}"
+        );
+
+        // Verify `cache_root_for_target` resolves the same default cache root inside a child
+        // Btrfs subvolume (never treating the subvolume as a separate filesystem mount).
+        let st_parent = Command::new(bin())
+            .args(["status", "--target-dir"])
+            .arg(root)
+            .env_remove("GIT_COW_CACHE_DIR")
+            .output()
+            .unwrap();
+        let st_nested = Command::new(bin())
+            .args(["status", "--target-dir"])
+            .arg(&nested_wt)
+            .env_remove("GIT_COW_CACHE_DIR")
+            .output()
+            .unwrap();
+        assert!(st_parent.status.success() && st_nested.status.success());
+        let jp: serde_json::Value = serde_json::from_slice(&st_parent.stdout).unwrap();
+        let jn: serde_json::Value = serde_json::from_slice(&st_nested.stdout).unwrap();
+        assert_eq!(
+            jp["cache_dir"], jn["cache_dir"],
+            "nested Btrfs subvolume must share the parent filesystem cache_dir"
+        );
     }
 
     // 3. Test T3 worktreeLayout.remove + idempotent re-creation when branch already exists.

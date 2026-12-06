@@ -503,6 +503,26 @@ fn wait_past_second(built_sec: u64) {
     }
 }
 
+fn reap_orphaned_pool_slots(pdir: &Path) {
+    let now = SystemTime::now();
+    let Ok(rd) = fs::read_dir(pdir) else {
+        return;
+    };
+    for slot in rd.flatten() {
+        let name = slot.file_name();
+        let sname = name.to_string_lossy();
+        if sname.starts_with(".building-") || sname.contains(".trash-") {
+            platform::remove_subvol_or_tree(&slot.path());
+        } else if sname.starts_with(".claimed-") {
+            if let Ok(m) = slot.metadata().and_then(|m| m.modified()) {
+                if now.duration_since(m).unwrap_or_default().as_secs() > ABANDONED_AGE_SECS {
+                    platform::remove_subvol_or_tree(&slot.path());
+                }
+            }
+        }
+    }
+}
+
 /// Refill pre-cloned ready pool slots for a given seed (`<bucket>/<tree>-<fp>`).
 /// Used on macOS APFS (`clonefile`) and Windows ReFS (`reflink-copy`) so foreground
 /// worktree creation is an O(1) atomic same-volume `rename`.
@@ -533,6 +553,11 @@ pub fn fill_pool_for_seed(
         Some(g) => g,
         None => return Ok(count_ready_pool_slots(bucket, tree, fp)),
     };
+
+    // Holding the exclusive `.pool.lock` proves no other builder owns a `.building-*` slot in
+    // this pool directory, so any leftover `.building-*` or `.trash-*` entries are orphaned from
+    // a killed refill and can be reaped immediately.
+    reap_orphaned_pool_slots(&pdir);
 
     let mut ready = count_ready_pool_slots(bucket, tree, fp);
     while ready < target {
@@ -1899,4 +1924,31 @@ pub fn t3_remove() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reap_orphaned_pool_slots_cleans_building_and_preserves_ready() {
+        let td = tempfile::tempdir().unwrap();
+        let pdir = td.path();
+        let building = pdir.join(".building-deadbeef01");
+        let trash = pdir.join("ready-abc.trash-0123456789");
+        let ready = pdir.join("ready-keepme0001");
+        let claimed = pdir.join(".claimed-1234-abcd1234");
+        fs::create_dir_all(building.join("files")).unwrap();
+        fs::write(building.join("files").join("a.txt"), "x").unwrap();
+        fs::create_dir_all(&trash).unwrap();
+        fs::create_dir_all(ready.join("files")).unwrap();
+        fs::create_dir_all(claimed.join("files")).unwrap();
+
+        reap_orphaned_pool_slots(pdir);
+
+        assert!(!building.exists(), "orphaned .building-* must be removed");
+        assert!(!trash.exists(), "orphaned .trash-* must be removed");
+        assert!(ready.exists(), "ready-* slot must be preserved");
+        assert!(claimed.exists(), "fresh .claimed-* slot must be preserved");
+    }
 }
