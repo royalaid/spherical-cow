@@ -391,7 +391,6 @@ impl BuildStore {
             return Ok(None);
         };
 
-        let _ = platform::create_private_dir_all(&self.staging_dir());
         let stage_dir = self.staging_dir();
         match out_parent.stage_clone_verified(
             &blob,

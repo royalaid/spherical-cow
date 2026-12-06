@@ -1328,20 +1328,55 @@ pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut created = false;
         if fs::symlink_metadata(path).is_err() {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             builder.create(path)?;
+            created = true;
         }
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if st.st_uid != euid {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing symlink directory: {}", path.display()),
+                io::ErrorKind::PermissionDenied,
+                format!("store directory not owned by current user: {}", path.display()),
             ));
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        if created && (st.st_mode & 0o777) != 0o700 {
+            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if (st.st_mode & 0o077) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing non-private store directory (mode {:04o}): {}",
+                    st.st_mode & 0o777,
+                    path.display()
+                ),
+            ));
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -1651,13 +1686,27 @@ fn open_same_dev_private_stage_dir(
         return None;
     }
     let c_leaf = CString::new(leaf.as_bytes()).ok()?;
-    let raw = unsafe {
+    let mut raw = unsafe {
         libc::openat(
             parent.dir_fd.as_raw_fd(),
             c_leaf.as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
+    if raw < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+        // `parent.dir_fd` is already validated owner-only `0700` with no extended ACL, so
+        // creating `staging` via `mkdirat` relative to it cannot race an untrusted user.
+        let mrc = unsafe { libc::mkdirat(parent.dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0o700) };
+        if mrc == 0 || io::Error::last_os_error().kind() == io::ErrorKind::AlreadyExists {
+            raw = unsafe {
+                libc::openat(
+                    parent.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+        }
+    }
     if raw < 0 {
         return None;
     }

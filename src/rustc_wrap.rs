@@ -630,7 +630,6 @@ fn stage_file_atomic_nofollow(
     bytes: &[u8],
 ) -> io::Result<platform::StagedFile> {
     let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
-    let _ = platform::create_private_dir_all(&store.staging_dir());
     let stage_dir = store.staging_dir();
     parent.stage_atomic_bytes(&leaf, bytes, Some((store.root(), &stage_dir)))
 }
@@ -642,7 +641,6 @@ fn write_file_atomic_nofollow(
     bytes: &[u8],
 ) -> io::Result<bool> {
     let (parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
-    let _ = platform::create_private_dir_all(&store.staging_dir());
     let stage_dir = store.staging_dir();
     parent.write_atomic_bytes(&leaf, bytes, Some((store.root(), &stage_dir)))
 }
