@@ -345,8 +345,10 @@ fn main() -> ExitCode {
         Commands::Store { command } => match command {
             StoreCommands::Status { target_dir } => {
                 let store = build_store::BuildStore::open(target_dir.as_deref());
-                println!("{}", serde_json::to_string_pretty(&store.stats()).unwrap());
-                Ok(())
+                store
+                    .stats()
+                    .map(|s| println!("{}", serde_json::to_string_pretty(&s).unwrap()))
+                    .map_err(|e| e.to_string())
             }
             StoreCommands::Verify {
                 dry_run,
@@ -391,7 +393,11 @@ fn main() -> ExitCode {
         Commands::Status { target_dir } => {
             let root = engine::cache_root(target_dir.as_deref());
             let kind = platform::backend_kind(&root);
-            let build_store_stats = build_store::BuildStore::open(target_dir.as_deref()).stats();
+            let build_store_stats = match build_store::BuildStore::open(target_dir.as_deref()).stats()
+            {
+                Ok(s) => serde_json::to_value(s).unwrap(),
+                Err(e) => serde_json::json!({ "error": e.to_string() }),
+            };
             let shim_path = platform::user_home_dir().join(".local").join("bin").join("git");
             let legacy_shim = fs::read(&shim_path)
                 .map(|b| {

@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -315,20 +315,23 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         }
     };
 
-    let parse_search_dir = |val: &str, native_dirs: &mut Vec<PathBuf>| {
-        if val.starts_with("dependency=") {
-            return;
-        }
-        let path_part = val
-            .strip_prefix("native=")
-            .or_else(|| val.strip_prefix("all="))
-            .or_else(|| val.strip_prefix("framework="))
-            .or_else(|| val.strip_prefix("crate="))
-            .unwrap_or(val);
-        if !path_part.is_empty() {
-            native_dirs.push(PathBuf::from(path_part));
-        }
-    };
+    let parse_search_dir =
+        |val: &str, native_dirs: &mut Vec<PathBuf>, has_custom_link_args: &mut bool| {
+            if val.starts_with("dependency=") || val.starts_with("crate=") {
+                return;
+            }
+            if val.starts_with("framework=") {
+                *has_custom_link_args = true;
+                return;
+            }
+            let path_part = val
+                .strip_prefix("native=")
+                .or_else(|| val.strip_prefix("all="))
+                .unwrap_or(val);
+            if !path_part.is_empty() {
+                native_dirs.push(PathBuf::from(path_part));
+            }
+        };
 
     while i < args.len() {
         let a = args[i].to_str()?;
@@ -395,14 +398,14 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
         }
         if a == "-L" {
             if let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) {
-                parse_search_dir(val, &mut native_search_dirs);
+                parse_search_dir(val, &mut native_search_dirs, &mut has_custom_link_args);
             }
             i += 2;
             continue;
         }
         if let Some(val) = a.strip_prefix("-L") {
             if !val.is_empty() {
-                parse_search_dir(val, &mut native_search_dirs);
+                parse_search_dir(val, &mut native_search_dirs, &mut has_custom_link_args);
             }
             i += 1;
             continue;
@@ -620,27 +623,22 @@ fn sidecar_id_path(artifact: &Path) -> Option<PathBuf> {
     Some(parent.join(".cow-ids").join(format!("{name}.id")))
 }
 
-fn write_file_atomic_nofollow(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = dst
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
-    if let Ok(pm) = fs::symlink_metadata(parent) {
-        if pm.file_type().is_symlink() || !pm.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing symlink parent directory",
-            ));
-        }
-    } else {
-        fs::create_dir_all(parent)?;
-    }
+fn write_file_atomic_nofollow(out_root: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
+    platform::ensure_safe_parent_under_root(out_root, dst)?;
     let tmp = dst.with_file_name(format!(
         ".cow-tmp-{}-{}",
         std::process::id(),
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     {
-        let mut f = File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
     }
@@ -654,7 +652,7 @@ fn write_file_atomic_nofollow(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_sidecar_id(artifact: &Path, unit_key: &str, file_sha: &str) {
+fn write_sidecar_id(out_root: &Path, artifact: &Path, unit_key: &str, file_sha: &str) {
     let Some(sidecar) = sidecar_id_path(artifact) else {
         return;
     };
@@ -671,7 +669,7 @@ fn write_sidecar_id(artifact: &Path, unit_key: &str, file_sha: &str) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let body = format!("{}:{}:{unit_key}:{file_sha}\n", meta.len(), mtime_ns);
-    let _ = write_file_atomic_nofollow(&sidecar, body.as_bytes());
+    let _ = write_file_atomic_nofollow(out_root, &sidecar, body.as_bytes());
 }
 
 fn extern_identity(path: &Path) -> Option<String> {
@@ -719,13 +717,14 @@ fn has_untracked_proc_macro_extern(externs: &[(String, PathBuf)]) -> bool {
     false
 }
 
-/// Resolve and hash native libraries referenced by `-l` in `-L` directories outside `OUT_DIR`.
-/// Returns `None` if linking depends on an external native library/search path or custom link arg
-/// that cannot be soundly verified (causing the caller to bypass caching).
+/// Resolve and hash native libraries referenced by `-l` in exact compiler `-L` search order.
+/// Returns `None` if linking depends on custom link args, frameworks, unresolved libraries under
+/// custom `-L` search paths, ambiguous matches within a directory, or external `-L` search paths
+/// without explicit `-l` flags (causing the caller to bypass caching).
 fn hash_external_native_links(
     parsed: &ParsedRustc,
     build_out_dir: Option<&Path>,
-    target_root: Option<&Path>,
+    cwd: &Path,
 ) -> Option<String> {
     if parsed.metadata_only {
         return Some(String::new());
@@ -734,79 +733,92 @@ fn hash_external_native_links(
         return None;
     }
 
-    let external_dirs: Vec<&PathBuf> = parsed
+    // Preserve exact compiler CLI `-L` search order (including target-local and OUT_DIR dirs).
+    let search_dirs: Vec<PathBuf> = parsed
         .native_search_dirs
         .iter()
-        .filter(|d| {
-            let in_out = build_out_dir.is_some_and(|bo| d.starts_with(bo));
-            let in_target = target_root.is_some_and(|tr| d.starts_with(tr));
-            !in_out && !in_target
-        })
+        .map(|d| if d.is_absolute() { d.clone() } else { cwd.join(d) })
         .collect();
 
-    if parsed.link_libs.is_empty() && external_dirs.is_empty() {
-        return Some(String::new());
-    }
-
-    // Build candidate search list: build OUT_DIR + external -L directories.
-    let mut search_dirs: Vec<&Path> = Vec::new();
-    if let Some(bo) = build_out_dir {
-        search_dirs.push(bo);
-    }
-    for d in &external_dirs {
-        search_dirs.push(d.as_path());
+    if parsed.link_libs.is_empty() {
+        // Without explicit `-l`, an external `-L` outside already-hashed `OUT_DIR` could still be
+        // referenced by `#[link(...)]` attributes in Rust source; bypass caching to stay sound.
+        let has_unhashed_search = search_dirs
+            .iter()
+            .any(|d| !build_out_dir.is_some_and(|bo| d.starts_with(bo)));
+        return if has_unhashed_search {
+            None
+        } else {
+            Some(String::new())
+        };
     }
 
     let mut h = Sha256::new();
-    h.update(b"cow-wt-native-links-v1\0");
+    h.update(b"cow-wt-native-links-v2\0");
 
     for spec in &parsed.link_libs {
         // Parse `[kind[:modifiers]=]NAME[:RENAME]`
-        let (kind, rest) = match spec.split_once('=') {
-            Some((k, r)) => (k.split(':').next().unwrap_or(k), r),
+        let (kind_full, rest) = match spec.split_once('=') {
+            Some((k, r)) => (k, r),
             None => ("", spec.as_str()),
         };
+        let mut kind_parts = kind_full.split(':');
+        let kind = kind_parts.next().unwrap_or("");
+        let is_verbatim = kind_parts.any(|m| m == "+verbatim" || m == "verbatim");
         let lib_name = rest.split(':').next().unwrap_or(rest);
-        if lib_name.is_empty() {
+        if lib_name.is_empty() || matches!(kind, "framework" | "raw-dylib") {
             return None;
         }
-        let candidates: Vec<String> = match kind {
-            "static" => vec![format!("lib{lib_name}.a"), format!("{lib_name}.lib")],
-            "framework" => return None,
-            _ => vec![
-                format!("lib{lib_name}.a"),
+        let candidates: Vec<String> = if is_verbatim {
+            vec![lib_name.to_string()]
+        } else if kind == "static" {
+            vec![format!("lib{lib_name}.a"), format!("{lib_name}.lib")]
+        } else {
+            vec![
                 format!("lib{lib_name}.so"),
                 format!("lib{lib_name}.dylib"),
-                format!("{lib_name}.lib"),
+                format!("lib{lib_name}.a"),
                 format!("{lib_name}.dll.lib"),
-            ],
+                format!("{lib_name}.lib"),
+            ]
         };
 
-        let mut found: Option<PathBuf> = None;
-        'outer: for dir in &search_dirs {
+        let mut found: Option<(PathBuf, String)> = None;
+        for dir in &search_dirs {
+            let mut dir_matches: Vec<(PathBuf, String)> = Vec::new();
             for cand in &candidates {
                 let p = dir.join(cand);
-                if p.is_file() {
-                    found = Some(p);
-                    break 'outer;
+                if fs::symlink_metadata(&p).is_ok() {
+                    dir_matches.push((p, cand.clone()));
                 }
+            }
+            if dir_matches.len() > 1 {
+                // Ambiguous multiple archive/shared candidates in the same search directory.
+                return None;
+            }
+            if dir_matches.len() == 1 {
+                found = dir_matches.pop();
+                break;
             }
         }
 
-        if let Some(lib_path) = found {
+        if let Some((lib_path, cand_name)) = found {
+            // `sha256_file_nofollow` fails closed on symlinks or non-regular files -> bypass.
             let (sha, sz) = sha256_file_nofollow(&lib_path).ok()?;
             h.update(spec.as_bytes());
             h.update(b"=");
+            h.update(cand_name.as_bytes());
+            h.update(b":");
             h.update(sz.to_le_bytes());
             h.update(sha.as_bytes());
             h.update(b"\0");
-        } else if kind == "static" || !external_dirs.is_empty() {
-            // Static archive or external search path could not be resolved locally -> bypass cache
-            // so replaced or deleted libraries are never masked by a stale hit.
+        } else if kind == "static" || !search_dirs.is_empty() {
+            // Static archive or library under custom `-L` directories could not be resolved
+            // unambiguously -> bypass cache so replaced/deleted libraries are never masked.
             return None;
         } else {
             // Standard system dynamic library (e.g. `-l btrfsutil`, `-l dl`, `-l pthread`) with
-            // no custom external `-L` directory. Check system library presence via dynamic name.
+            // no custom `-L` search directories.
             h.update(b"syslib:");
             h.update(spec.as_bytes());
             h.update(b"\0");
@@ -1503,11 +1515,11 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
         String::new()
     };
 
-    // Soundness check for native link libraries (`-l` / external `-L` / `-C link-arg`).
+    // Soundness check for native link libraries (`-l` / `-L` in exact CLI order / `-C link-arg`).
     let Some(native_links_hash) = hash_external_native_links(
         &parsed,
         build_out_dir.as_deref().map(Path::new),
-        target_root_path.as_deref(),
+        &cwd,
     ) else {
         verbose_log(&format!(
             "skip {}: unhashable external native link inputs",
@@ -1582,11 +1594,28 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
     feed(cwd_norm.as_bytes());
     feed(b"\0");
 
-    // Hash all user arguments (including any caller-supplied `--remap-path-prefix`).
+    // Hash all user arguments; explicit caller `--remap-path-prefix` operands are hashed verbatim
+    // (without target/workspace normalization) because different remap destinations produce
+    // different `file!()` strings in the compiled artifact.
     let user_args = &exec_args[..user_arg_len];
     let mut i = 0usize;
     while i < user_args.len() {
         let a = user_args[i].to_string_lossy();
+        if a == "--remap-path-prefix" {
+            feed(b"--remap-path-prefix\0");
+            if let Some(next) = user_args.get(i + 1) {
+                feed(next.as_encoded_bytes());
+                feed(b"\0");
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--remap-path-prefix=") {
+            feed(user_args[i].as_encoded_bytes());
+            feed(b"\0");
+            i += 1;
+            continue;
+        }
         if a == "-L" {
             if let Some(next) = user_args.get(i + 1) {
                 let ns = next.to_string_lossy();
@@ -1941,7 +1970,7 @@ fn run_wrapper(compiler: &OsStr, args: &[OsString]) -> ExitCode {
                 forward_streams(&out.stdout, &out.stderr);
                 return ExitCode::SUCCESS;
             };
-            write_sidecar_id(out_p, &unit_id_tag, &sha);
+            write_sidecar_id(&parsed.out_dir, out_p, &unit_id_tag, &sha);
             stored_outputs.push(StoredOutput {
                 rel_path: rel_str,
                 sha256: sha,
@@ -2070,20 +2099,20 @@ fn restore_unit_outputs(
                 build_out_dir,
                 crate_name,
             );
-            if write_file_atomic_nofollow(&dst, expanded.as_bytes()).is_err() {
+            if write_file_atomic_nofollow(out_dir, &dst, expanded.as_bytes()).is_err() {
                 cleanup_partial(&restored_paths);
                 return false;
             }
             restored_paths.push(dst);
         } else {
             let ok = store
-                .restore_blob_to_file(&item.sha256, item.size, &dst, item.executable)
+                .restore_blob_to_file(&item.sha256, item.size, out_dir, &dst, item.executable)
                 .unwrap_or(false);
             if !ok {
                 cleanup_partial(&restored_paths);
                 return false;
             }
-            write_sidecar_id(&dst, &unit_id_tag, &item.sha256);
+            write_sidecar_id(out_dir, &dst, &unit_id_tag, &item.sha256);
             restored_paths.push(dst);
         }
     }

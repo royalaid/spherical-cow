@@ -353,7 +353,8 @@ impl BuildStore {
         Ok((sha, size))
     }
 
-    /// CoW-clone a blob into a private staged temp file next to `dst`, verify exact size +
+    /// CoW-clone a blob into a private staged temp file next to `dst` (strictly beneath
+    /// `out_root`, rejecting any symlink component along `out_root..dst`), verify exact size +
     /// SHA-256 on the staged bytes (preventing TOCTOU between verification and clone), and then
     /// atomically rename into `dst`. Returns `Ok(true)` on verified restore, `Ok(false)` on
     /// miss/corruption (never exposes unverified bytes at `dst`).
@@ -361,9 +362,11 @@ impl BuildStore {
         &self,
         sha: &str,
         expected_size: u64,
+        out_root: &Path,
         dst: &Path,
         executable: bool,
     ) -> io::Result<bool> {
+        platform::ensure_safe_parent_under_root(out_root, dst)?;
         let Ok(blob) = self.blob_path(sha) else {
             return Ok(false);
         };
@@ -377,9 +380,6 @@ impl BuildStore {
             return Ok(false);
         }
 
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let tmp = dst.with_file_name(format!(
             ".cow-restore-{}-{}",
             std::process::id(),
@@ -524,48 +524,56 @@ impl BuildStore {
         Ok(())
     }
 
-    pub fn stats(&self) -> StoreStats {
+    pub fn stats(&self) -> io::Result<StoreStats> {
+        self.check_root_dirs_not_symlinks()?;
         let mut rust_units = 0u64;
         let mut native_objects = 0u64;
         let mut blobs = 0u64;
         let mut total_bytes = 0u64;
         let mut quarantine_entries = 0u64;
 
-        for p in walk_files(&self.blobs_dir()) {
-            if let Ok(m) = fs::symlink_metadata(&p) {
-                if m.is_file() {
-                    blobs += 1;
-                    total_bytes += m.len();
+        if fs::symlink_metadata(&self.root).is_ok() {
+            for p in walk_files(&self.blobs_dir()) {
+                if let Ok(m) = fs::symlink_metadata(&p) {
+                    if !m.file_type().is_symlink() && m.is_file() {
+                        blobs += 1;
+                        total_bytes += m.len();
+                    }
                 }
             }
-        }
-        for p in walk_files(&self.units_dir()) {
-            if let Ok(m) = fs::symlink_metadata(&p) {
-                if m.is_file() {
-                    total_bytes += m.len();
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        if name.ends_with(".json") && !name.ends_with(".deps.json") {
-                            rust_units += 1;
+            for p in walk_files(&self.units_dir()) {
+                if let Ok(m) = fs::symlink_metadata(&p) {
+                    if !m.file_type().is_symlink() && m.is_file() {
+                        total_bytes += m.len();
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            if name.ends_with(".json") && !name.ends_with(".deps.json") {
+                                rust_units += 1;
+                            }
                         }
                     }
                 }
             }
-        }
-        for p in walk_files(&self.native_dir()) {
-            if let Ok(m) = fs::symlink_metadata(&p) {
-                if m.is_file() {
-                    total_bytes += m.len();
-                    if p.extension().and_then(|e| e.to_str()) == Some("json") {
-                        native_objects += 1;
+            for p in walk_files(&self.native_dir()) {
+                if let Ok(m) = fs::symlink_metadata(&p) {
+                    if !m.file_type().is_symlink() && m.is_file() {
+                        total_bytes += m.len();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                            native_objects += 1;
+                        }
+                    }
+                }
+            }
+            let qdir = self.quarantine_dir();
+            if let Ok(qm) = fs::symlink_metadata(&qdir) {
+                if !qm.file_type().is_symlink() && qm.is_dir() {
+                    if let Ok(rd) = fs::read_dir(&qdir) {
+                        quarantine_entries = rd.flatten().count() as u64;
                     }
                 }
             }
         }
-        if let Ok(rd) = fs::read_dir(self.quarantine_dir()) {
-            quarantine_entries = rd.flatten().count() as u64;
-        }
 
-        StoreStats {
+        Ok(StoreStats {
             root: self.root.to_string_lossy().into_owned(),
             backend: platform::backend_kind(&self.root).as_str().to_string(),
             rust_units,
@@ -574,7 +582,7 @@ impl BuildStore {
             total_logical_bytes: total_bytes,
             total_logical_mib: (total_bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0,
             quarantine_entries,
-        }
+        })
     }
 
     /// Verify that store root and top-level subdirectories are real directories (not symlinks).
@@ -791,7 +799,22 @@ impl BuildStore {
         dry_run: bool,
     ) -> io::Result<GcReport> {
         self.check_root_dirs_not_symlinks()?;
-        let _guard = if !dry_run && self.root.exists() {
+        // If the store root does not exist, return immediately so we never scan without a lock
+        // while a concurrent first publisher creates the store.
+        if fs::symlink_metadata(&self.root).is_err() {
+            return Ok(GcReport {
+                root: self.root.to_string_lossy().into_owned(),
+                dry_run,
+                max_age_days,
+                max_size_bytes,
+                manifests_removed: 0,
+                blobs_removed: 0,
+                quarantine_removed: 0,
+                bytes_freed: 0,
+                bytes_remaining: 0,
+            });
+        }
+        let _guard = if !dry_run {
             Some(self.lock_exclusive()?)
         } else {
             None
@@ -894,9 +917,12 @@ impl BuildStore {
 
         // Sweep abandoned temporary files (safe under exclusive store lock).
         let mut bytes_freed = 0u64;
+        let mut failed_temp_bytes = 0u64;
         for (tp, sz) in temp_files {
             if dry_run || fs::remove_file(&tp).is_ok() {
                 bytes_freed += sz;
+            } else {
+                failed_temp_bytes += sz;
             }
         }
 
@@ -920,18 +946,20 @@ impl BuildStore {
             }
         }
 
-        // Sweep quarantine items (aged, or all when max_size_bytes requires headroom).
+        // First sweep only aged quarantine items; non-aged quarantine entries are only evicted
+        // below if the retained store actually exceeds `max_size_bytes`.
         let mut quarantine_removed = 0u64;
-        let mut quarantine_kept_bytes = 0u64;
         let mut q_entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
         if let Ok(meta) = fs::symlink_metadata(self.quarantine_dir()) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 if let Ok(rd) = fs::read_dir(self.quarantine_dir()) {
                     for item in rd.flatten() {
                         let p = item.path();
-                        let m = fs::symlink_metadata(&p).ok();
-                        let mtime = m.as_ref().and_then(|x| x.modified().ok()).unwrap_or(UNIX_EPOCH);
-                        let sz = m.map(|x| x.len()).unwrap_or(0);
+                        let mtime = fs::symlink_metadata(&p)
+                            .ok()
+                            .and_then(|x| x.modified().ok())
+                            .unwrap_or(UNIX_EPOCH);
+                        let sz = entry_tree_bytes(&p);
                         q_entries.push((p, mtime, sz));
                     }
                 }
@@ -940,7 +968,7 @@ impl BuildStore {
         q_entries.sort_by_key(|e| e.1);
         let mut q_surviving: Vec<(PathBuf, u64)> = Vec::new();
         for (p, mtime, sz) in q_entries {
-            if mtime < cutoff || max_size_bytes.is_some() {
+            if mtime < cutoff {
                 if dry_run {
                     quarantine_removed += 1;
                     bytes_freed += sz;
@@ -957,16 +985,31 @@ impl BuildStore {
                 q_surviving.push((p, sz));
             }
         }
-        for (_, sz) in &q_surviving {
-            quarantine_kept_bytes += *sz;
-        }
 
-        // Enforce optional max_size_bytes via LRU eviction of oldest remaining manifests.
+        // Enforce optional max_size_bytes: account for failed temp files, quarantine items,
+        // manifests, referenced blobs, and retained `.deps.json` indexes. Only evict quarantine
+        // and LRU manifests when total retained bytes exceed `limit`.
         if let Some(limit) = max_size_bytes {
             let mut blob_refcount: HashMap<String, (usize, u64)> = HashMap::new();
-            let mut active_bytes = quarantine_kept_bytes;
+            let mut base_refcount: HashMap<String, usize> = HashMap::new();
+            let mut deps_size_by_base: HashMap<String, u64> = HashMap::new();
+            for (_, base, sz) in &deps_indexes {
+                *deps_size_by_base.entry(base.clone()).or_insert(0) += *sz;
+            }
+
+            let mut active_bytes = failed_temp_bytes;
+            for (_, sz) in &q_surviving {
+                active_bytes += *sz;
+            }
             for e in &kept {
                 active_bytes += e.manifest_size;
+                if let Some(bk) = &e.base_key {
+                    let bc = base_refcount.entry(bk.clone()).or_insert(0);
+                    if *bc == 0 {
+                        active_bytes += deps_size_by_base.get(bk).copied().unwrap_or(0);
+                    }
+                    *bc += 1;
+                }
                 for (sha, sz) in &e.blobs {
                     let rc = blob_refcount.entry(sha.clone()).or_insert((0, *sz));
                     if rc.0 == 0 {
@@ -976,29 +1019,67 @@ impl BuildStore {
                 }
             }
 
-            let mut survivors: Vec<ManifestEntry> = Vec::with_capacity(kept.len());
-            for e in kept {
-                if active_bytes > limit {
-                    let removed_ok = dry_run || fs::remove_file(&e.path).is_ok();
-                    if removed_ok {
-                        manifests_removed += 1;
-                        bytes_freed += e.manifest_size;
-                        active_bytes = active_bytes.saturating_sub(e.manifest_size);
-                        for (sha, sz) in &e.blobs {
-                            if let Some(rc) = blob_refcount.get_mut(sha) {
-                                rc.0 = rc.0.saturating_sub(1);
-                                if rc.0 == 0 {
-                                    active_bytes = active_bytes.saturating_sub(*sz);
+            // Evict non-aged quarantine entries oldest-first only while over budget.
+            if active_bytes > limit {
+                let mut q_after: Vec<(PathBuf, u64)> = Vec::with_capacity(q_surviving.len());
+                for (p, sz) in q_surviving {
+                    if active_bytes > limit {
+                        if dry_run {
+                            quarantine_removed += 1;
+                            bytes_freed += sz;
+                            active_bytes = active_bytes.saturating_sub(sz);
+                            continue;
+                        }
+                        platform::remove_subvol_or_tree(&p);
+                        if fs::symlink_metadata(&p).is_err() {
+                            quarantine_removed += 1;
+                            bytes_freed += sz;
+                            active_bytes = active_bytes.saturating_sub(sz);
+                            continue;
+                        }
+                    }
+                    q_after.push((p, sz));
+                }
+                q_surviving = q_after;
+            }
+
+            // Evict oldest surviving manifests while still over budget.
+            if active_bytes > limit {
+                let mut survivors: Vec<ManifestEntry> = Vec::with_capacity(kept.len());
+                for e in kept {
+                    if active_bytes > limit {
+                        let removed_ok = dry_run || fs::remove_file(&e.path).is_ok();
+                        if removed_ok {
+                            manifests_removed += 1;
+                            bytes_freed += e.manifest_size;
+                            active_bytes = active_bytes.saturating_sub(e.manifest_size);
+                            if let Some(bk) = &e.base_key {
+                                if let Some(bc) = base_refcount.get_mut(bk) {
+                                    *bc = bc.saturating_sub(1);
+                                    if *bc == 0 {
+                                        let dsz = deps_size_by_base.get(bk).copied().unwrap_or(0);
+                                        active_bytes = active_bytes.saturating_sub(dsz);
+                                    }
                                 }
                             }
+                            for (sha, sz) in &e.blobs {
+                                if let Some(rc) = blob_refcount.get_mut(sha) {
+                                    rc.0 = rc.0.saturating_sub(1);
+                                    if rc.0 == 0 {
+                                        active_bytes = active_bytes.saturating_sub(*sz);
+                                    }
+                                }
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                    survivors.push(e);
                 }
-                survivors.push(e);
+                kept = survivors;
             }
-            kept = survivors;
         }
+
+        let quarantine_kept_bytes: u64 = q_surviving.iter().map(|(_, sz)| *sz).sum();
 
         // Collect all blobs and base_keys referenced by surviving manifests.
         let mut referenced_blobs: HashSet<String> = HashSet::new();
@@ -1012,8 +1093,8 @@ impl BuildStore {
             }
         }
 
-        // Sweep orphan `.deps.json` indexes and include retained indexes in bytes_remaining.
-        let mut bytes_remaining = quarantine_kept_bytes;
+        // Sweep orphan `.deps.json` indexes and include retained indexes + failed temps in bytes_remaining.
+        let mut bytes_remaining = failed_temp_bytes + quarantine_kept_bytes;
         for (dp, base, sz) in deps_indexes {
             if !referenced_bases.contains(&base) {
                 if dry_run || fs::remove_file(&dp).is_ok() {
@@ -1062,6 +1143,27 @@ impl BuildStore {
             bytes_remaining,
         })
     }
+}
+
+fn entry_tree_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        for p in walk_files(path) {
+            if let Ok(m) = fs::symlink_metadata(&p) {
+                if !m.file_type().is_symlink() && m.is_file() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+        return total;
+    }
+    0
 }
 
 fn walk_files(root: &Path) -> Vec<PathBuf> {

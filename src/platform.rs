@@ -169,8 +169,28 @@ pub fn configure_quiet_cmd(cmd: &mut Command) {
 }
 
 pub fn touch_mtime_now(path: &Path) {
-    if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
-        let _ = f.set_modified(SystemTime::now());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(f) = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                let _ = f.set_modified(SystemTime::now());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+            }
+        }
     }
 }
 
@@ -275,21 +295,81 @@ pub fn cache_root_for_target(target_hint: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Exclusive advisory file lock backed by `std::fs::File::lock` / `try_lock` (cross-platform).
+/// Exclusive/shared advisory file lock backed by `std::fs::File::lock` / `try_lock`
+/// (cross-platform), refusing symlinks on both the lock file and its parent directory.
 pub struct FileLock {
     file: File,
 }
 
 impl FileLock {
-    pub fn lock(path: &Path, nonblocking: bool) -> io::Result<Option<Self>> {
+    fn open_lock_nofollow(path: &Path) -> io::Result<File> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                if let Ok(pm) = fs::symlink_metadata(parent) {
+                    if pm.file_type().is_symlink() || !pm.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing symlink or non-directory lock parent: {}",
+                                parent.display()
+                            ),
+                        ));
+                    }
+                } else {
+                    create_private_dir_all(parent)?;
+                }
+            }
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("lock path is not a regular file: {}", path.display()),
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink or non-regular lock file: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink lock file: {}", path.display()),
+                ));
+            }
+            Ok(file)
+        }
+    }
+
+    pub fn lock(path: &Path, nonblocking: bool) -> io::Result<Option<Self>> {
+        let file = Self::open_lock_nofollow(path)?;
         if nonblocking {
             match file.try_lock() {
                 Ok(()) => Ok(Some(Self { file })),
@@ -303,14 +383,7 @@ impl FileLock {
     }
 
     pub fn lock_shared(path: &Path) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let file = Self::open_lock_nofollow(path)?;
         file.lock_shared()?;
         Ok(Self { file })
     }
@@ -491,13 +564,17 @@ mod linux {
     }
 
     /// Linux `FS_IOC_FIEMAP` ioctl (`_IOWR('f', 11, struct fiemap)` = `0xc020660b`).
-    /// Returns deduplicable `(dev, extent_id, length)` tuples for physical disk accounting.
-    pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+    /// Distinguishes uncompressed physical ranges, compressed/encoded extents (`FIEMAP_EXTENT_ENCODED`,
+    /// where `fe_length` is uncompressed logical length and must not be interval-merged with neighbors),
+    /// and inode-private inline/delalloc extents.
+    pub fn file_physical_extents(path: &Path) -> Option<Vec<super::PhysicalExtent>> {
         use std::os::unix::fs::MetadataExt;
 
         const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
         const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
         const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+        const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+        const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
         const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
         const BATCH: usize = 64;
 
@@ -530,7 +607,6 @@ mod linux {
             return Some(Vec::new());
         }
         let dev = meta.dev();
-        let ino = meta.ino();
 
         let mut out = Vec::new();
         let mut start = 0u64;
@@ -557,13 +633,24 @@ mod linux {
                 if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
                     saw_last = true;
                 }
-                if (ext.fe_flags & FIEMAP_EXTENT_UNKNOWN) != 0 {
-                    // Delayed allocation not yet assigned a physical block: treat as inode-private.
-                    out.push((dev, (1u64 << 63) | ino, ext.fe_length));
-                } else if (ext.fe_flags & FIEMAP_EXTENT_DATA_INLINE) != 0 || ext.fe_physical == 0 {
-                    out.push((dev, (1u64 << 63) | ino, ext.fe_length));
+                let is_private = (ext.fe_flags
+                    & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE))
+                    != 0
+                    || ext.fe_physical == 0;
+                if is_private {
+                    out.push(super::PhysicalExtent::Private { len: ext.fe_length });
+                } else if (ext.fe_flags & FIEMAP_EXTENT_ENCODED) != 0 {
+                    out.push(super::PhysicalExtent::Encoded {
+                        dev,
+                        phys: ext.fe_physical,
+                        len: ext.fe_length,
+                    });
                 } else {
-                    out.push((dev, ext.fe_physical, ext.fe_length));
+                    out.push(super::PhysicalExtent::Range {
+                        dev,
+                        start: ext.fe_physical,
+                        len: ext.fe_length,
+                    });
                 }
                 start = ext.fe_logical.saturating_add(ext.fe_length);
             }
@@ -718,7 +805,7 @@ mod macos {
     /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` using `libc::log2phys`
     /// (which matches Darwin's `#pragma pack(4)` ABI layout) so shared `clonefile` blocks are
     /// counted once.
-    pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+    pub fn file_physical_extents(path: &Path) -> Option<Vec<super::PhysicalExtent>> {
         use std::os::unix::io::AsRawFd;
 
         let file = fs::File::open(path).ok()?;
@@ -743,7 +830,11 @@ mod macos {
             }
             let contig = l2p.l2p_contigbytes as u64;
             if l2p.l2p_devoffset >= 0 {
-                out.push((dev, l2p.l2p_devoffset as u64, contig));
+                out.push(super::PhysicalExtent::Range {
+                    dev,
+                    start: l2p.l2p_devoffset as u64,
+                    len: contig,
+                });
             }
             offset = offset.saturating_add(l2p.l2p_contigbytes);
         }
@@ -1239,9 +1330,107 @@ pub fn set_private_file_perms(path: &Path, executable: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Return deduplicable physical extent tuples `(dev, phys_offset_or_tag, length)` when supported
-/// by the OS/filesystem (Linux `FIEMAP`, macOS `F_LOG2PHYS_EXT`).
-pub fn file_physical_extents(path: &Path) -> Option<Vec<(u64, u64, u64)>> {
+/// Verify that `root` is an existing real directory (not a symlink), that `dst` stays strictly
+/// beneath `root` using normal path components only, that no directory component from `root`
+/// down to `dst.parent()` is a symlink (creating missing directories one component at a time),
+/// and that `dst` itself (if present) is not a symlink or directory.
+pub fn ensure_safe_parent_under_root(root: &Path, dst: &Path) -> io::Result<()> {
+    let rel = dst.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "destination {} escapes output root {}",
+                dst.display(),
+                root.display()
+            ),
+        )
+    })?;
+    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(seg) => comps.push(seg),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe relative destination path: {}", dst.display()),
+                ));
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("destination equals output root: {}", dst.display()),
+        ));
+    }
+
+    let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-directory output root: {}", root.display()),
+        ));
+    }
+
+    let mut cur = root.to_path_buf();
+    for seg in &comps[..comps.len() - 1] {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing symlink or non-directory parent component: {}",
+                            cur.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+                let meta = fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink component after create: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if dst_meta.file_type().is_symlink() || dst_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or directory destination: {}",
+                    dst.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Physical extent record returned by OS extent-mapping queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalExtent {
+    /// Uncompressed physical extent `[start, start + len)` on device `dev` (safe for interval union).
+    Range { dev: u64, start: u64, len: u64 },
+    /// Compressed/encoded extent (e.g. Linux Btrfs `FIEMAP_EXTENT_ENCODED`) where `phys` is the
+    /// physical disk offset and `len` is the uncompressed logical length; must be deduplicated by
+    /// `(dev, phys)` identity rather than interval-merged with neighbors.
+    Encoded { dev: u64, phys: u64, len: u64 },
+    /// Inode-private inline or delayed-allocation extent (never shared across inodes).
+    Private { len: u64 },
+}
+
+/// Return physical extents when supported by the OS/filesystem (Linux `FIEMAP`, macOS
+/// `F_LOG2PHYS_EXT`).
+pub fn file_physical_extents(path: &Path) -> Option<Vec<PhysicalExtent>> {
     #[cfg(target_os = "linux")]
     {
         linux::file_physical_extents(path)

@@ -417,8 +417,16 @@ fn run_driver(name: &str, args: &[OsString]) -> ExitCode {
 
     // Lookup in build store.
     if let Some(manifest) = store.load_native_manifest(&key) {
+        let abs_output = if parsed.output.is_absolute() {
+            parsed.output.clone()
+        } else {
+            env::current_dir()
+                .map(|d| d.join(&parsed.output))
+                .unwrap_or_else(|_| parsed.output.clone())
+        };
+        let out_root = abs_output.parent().unwrap_or_else(|| Path::new("."));
         if store
-            .restore_blob_to_file(&manifest.blob_sha256, manifest.size, &parsed.output, false)
+            .restore_blob_to_file(&manifest.blob_sha256, manifest.size, out_root, &abs_output, false)
             .unwrap_or(false)
         {
             if env::var("COW_WT_VERBOSE").as_deref() == Ok("1") {

@@ -202,7 +202,8 @@ fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
     assert_ne!(s1, s2, "CARGO_MANIFEST_DIR leaked across worktrees!");
     assert!(s2.contains("manifest-wt2"), "expected manifest-wt2, got {s2}");
 
-    // 6. Soundness guard (S3): user-supplied `--remap-path-prefix` flags must stay in the key!
+    // 6. Soundness guard (S3): user-supplied `--remap-path-prefix` flags must be hashed verbatim
+    // even when destinations lie under each build's own CARGO_TARGET_DIR!
     let r1 = root.join("remap-pkg");
     fs::create_dir_all(r1.join("src")).unwrap();
     fs::write(
@@ -212,16 +213,18 @@ fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
     .unwrap();
     fs::write(r1.join("src/main.rs"), "fn main() { println!(\"{}\", file!()); }\n").unwrap();
     let r_exe = if cfg!(windows) { "rmap.exe" } else { "rmap" };
-    let rf_a = "--remap-path-prefix=src=/alpha-src";
-    let rf_b = "--remap-path-prefix=src=/beta-src";
     let t_a = root.join("remap-ta");
     let t_b = root.join("remap-tb");
+    let dst_a = t_a.join("remapped-src");
+    let dst_b = t_b.join("remapped-src");
+    let rf_a = format!("--remap-path-prefix=src={}", dst_a.display());
+    let rf_b = format!("--remap-path-prefix=src={}", dst_b.display());
     assert!(
         run_cow_cargo(
             &r1,
             &store,
             &["build"],
-            &[("RUSTFLAGS", rf_a), ("CARGO_TARGET_DIR", &t_a.to_string_lossy())]
+            &[("RUSTFLAGS", &rf_a), ("CARGO_TARGET_DIR", &t_a.to_string_lossy())]
         )
         .status
         .success()
@@ -231,7 +234,7 @@ fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
             &r1,
             &store,
             &["build"],
-            &[("RUSTFLAGS", rf_b), ("CARGO_TARGET_DIR", &t_b.to_string_lossy())]
+            &[("RUSTFLAGS", &rf_b), ("CARGO_TARGET_DIR", &t_b.to_string_lossy())]
         )
         .status
         .success()
@@ -246,8 +249,9 @@ fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
     )
     .trim()
     .to_string();
-    assert_eq!(ro_a, "/alpha-src/main.rs");
-    assert_eq!(ro_b, "/beta-src/main.rs");
+    assert_ne!(ro_a, ro_b, "target-dir remap destinations must not collapse in cache key");
+    assert!(ro_a.contains("remap-ta"), "expected remap-ta in {ro_a}");
+    assert!(ro_b.contains("remap-tb"), "expected remap-tb in {ro_b}");
 
     // 7. Build script invoking `cow-wt --version` inside `cow-wt cargo` must NOT be hijacked (S11).
     let bs_dir = root.join("bs-cow");
@@ -327,7 +331,51 @@ fn cow_cargo_cross_worktree_store_check_guards_verify_and_gc() {
         String::from_utf8_lossy(&v_clean.stdout)
     );
 
-    // 9. Store GC with --max-size 1B evicts manifests, orphan .deps.json, quarantine & blobs (S16).
+    // 9. Store GC edge cases (S8, S15, S16):
+    // 9a. Absent store returns empty GC report without creating the store root (S15).
+    let absent_store = root.join("does-not-exist-store");
+    let gc_absent = Command::new(bin())
+        .args(["store", "gc", "--max-size", "1G"])
+        .env("COW_WT_STORE_DIR", &absent_store)
+        .output()
+        .unwrap();
+    assert!(gc_absent.status.success());
+    assert!(
+        !absent_store.exists(),
+        "gc on absent store must return immediately without creating root"
+    );
+
+    // 9b. Symlinked store root is rejected by `store status` (S8).
+    #[cfg(unix)]
+    {
+        let sym_store = root.join("symlink-store");
+        std::os::unix::fs::symlink(&store, &sym_store).unwrap();
+        let st_sym = Command::new(bin())
+            .args(["store", "status"])
+            .env("COW_WT_STORE_DIR", &sym_store)
+            .output()
+            .unwrap();
+        assert!(
+            !st_sym.status.success(),
+            "store status must reject symlinked store root"
+        );
+    }
+
+    // 9c. Generous --max-size (already within budget) must NOT clear non-aged quarantine (S16).
+    let gc_generous = Command::new(bin())
+        .args(["store", "gc", "--max-size", "1G"])
+        .env("COW_WT_STORE_DIR", &store)
+        .output()
+        .unwrap();
+    assert!(gc_generous.status.success());
+    let gc_gen_json: serde_json::Value = serde_json::from_slice(&gc_generous.stdout).unwrap();
+    assert_eq!(
+        gc_gen_json["quarantine_removed"].as_u64().unwrap(),
+        0,
+        "non-aged quarantine must remain when store already fits under --max-size: {gc_gen_json}"
+    );
+
+    // 9d. Tight --max-size 1B evicts manifests, orphan .deps.json, quarantine & blobs (S16).
     let gc = Command::new(bin())
         .args(["store", "gc", "--max-size", "1B"])
         .env("COW_WT_STORE_DIR", &store)
@@ -466,6 +514,81 @@ fn main() {
     assert!(b2_edit.status.success());
     let o2_edit = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o2_edit.stdout).trim(), "99");
+
+    // S1 regression: earlier target-local `-L` search directory shadows `OUT_DIR` archive;
+    // changing the earlier archive must change the linked output (never replay stale cache).
+    let shadow_dir = wt2.join("target/shadow-native");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    let build_shadow_lib = |val: i32| {
+        let c_src = shadow_dir.join("shadow.c");
+        let obj = shadow_dir.join("shadow.o");
+        let lib = shadow_dir.join("libhelper.a");
+        fs::write(&c_src, format!("int cow_c_val(void) {{ return {val}; }}\n")).unwrap();
+        assert!(
+            Command::new("cc")
+                .args(["-O2", "-c"])
+                .arg(&c_src)
+                .arg("-o")
+                .arg(&obj)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = fs::remove_file(&lib);
+        assert!(
+            Command::new("ar")
+                .args(["crus"])
+                .arg(&lib)
+                .arg(&obj)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let shadow_flag = format!("-L native={}", shadow_dir.display());
+    build_shadow_lib(301);
+    let _ = fs::remove_dir_all(wt2.join("target/debug"));
+    let s1_a = Command::new(bin())
+        .current_dir(&wt2)
+        .args(["cargo", "build"])
+        .env("COW_WT_STORE_DIR", &store)
+        .env("RUSTFLAGS", &shadow_flag)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    assert!(
+        s1_a.status.success(),
+        "shadow build 301 failed: {}",
+        String::from_utf8_lossy(&s1_a.stderr)
+    );
+    let so_a = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&so_a.stdout).trim(), "301");
+
+    // Replace the earlier target-local archive with 302 while OUT_DIR stays 99; rebuild into
+    // fresh debug dir so only the cache key distinguishes 301 vs 302.
+    build_shadow_lib(302);
+    let _ = fs::remove_dir_all(wt2.join("target/debug"));
+    let s1_b = Command::new(bin())
+        .current_dir(&wt2)
+        .args(["cargo", "build"])
+        .env("COW_WT_STORE_DIR", &store)
+        .env("RUSTFLAGS", &shadow_flag)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    assert!(
+        s1_b.status.success(),
+        "shadow build 302 failed: {}",
+        String::from_utf8_lossy(&s1_b.stderr)
+    );
+    let so_b = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&so_b.stdout).trim(),
+        "302",
+        "earlier target-local -L archive change must invalidate cache"
+    );
 }
 
 #[test]

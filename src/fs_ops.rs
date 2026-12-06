@@ -174,33 +174,54 @@ fn to_mib(bytes: u64) -> f64 {
     (bytes as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0
 }
 
-/// Accumulate physical extent ranges per device (separating real physical intervals from
-/// inode-private inline/delalloc tags with high bit set) and compute exact union byte count so
-/// partially overlapping extents after a clone-and-modify are never double-counted.
+/// Accumulate physical extents per device:
+/// - uncompressed `PhysicalExtent::Range` intervals are unioned per device so partially
+///   overlapping extents after a clone-and-modify are never double-counted;
+/// - compressed/encoded `PhysicalExtent::Encoded` extents (e.g. Btrfs `FIEMAP_EXTENT_ENCODED`,
+///   where `fe_length` is uncompressed logical length) are deduplicated by exact `(dev, phys)`
+///   start offset rather than interval-merged so distinct adjacent compressed extents never
+///   falsely overlap;
+/// - `PhysicalExtent::Private` inline/delalloc extents are summed without cross-inode merging.
 #[derive(Default)]
 struct ExtentUnion {
-    /// Real physical ranges `(start, end)` per device.
     ranges_by_dev: HashMap<u64, Vec<(u64, u64)>>,
-    /// Inode-private inline/unflushed extent bytes (not merged across inodes).
+    encoded_by_phys: HashMap<(u64, u64), u64>,
     private_bytes: u64,
 }
 
 impl ExtentUnion {
-    fn add_extents(&mut self, exts: &[(u64, u64, u64)]) -> u64 {
+    fn add_extents(&mut self, exts: &[platform::PhysicalExtent]) -> u64 {
         let mut file_alloc = 0u64;
-        for &(dev, phys_or_tag, len) in exts {
-            if len == 0 {
-                continue;
-            }
-            file_alloc = file_alloc.saturating_add(len);
-            if (phys_or_tag & (1u64 << 63)) != 0 {
-                self.private_bytes = self.private_bytes.saturating_add(len);
-            } else {
-                let end = phys_or_tag.saturating_add(len);
-                self.ranges_by_dev
-                    .entry(dev)
-                    .or_default()
-                    .push((phys_or_tag, end));
+        for &ext in exts {
+            match ext {
+                platform::PhysicalExtent::Range { dev, start, len } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    file_alloc = file_alloc.saturating_add(len);
+                    let end = start.saturating_add(len);
+                    self.ranges_by_dev
+                        .entry(dev)
+                        .or_default()
+                        .push((start, end));
+                }
+                platform::PhysicalExtent::Encoded { dev, phys, len } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    file_alloc = file_alloc.saturating_add(len);
+                    let slot = self.encoded_by_phys.entry((dev, phys)).or_insert(0);
+                    if len > *slot {
+                        *slot = len;
+                    }
+                }
+                platform::PhysicalExtent::Private { len } => {
+                    if len == 0 {
+                        continue;
+                    }
+                    file_alloc = file_alloc.saturating_add(len);
+                    self.private_bytes = self.private_bytes.saturating_add(len);
+                }
             }
         }
         file_alloc
@@ -212,6 +233,9 @@ impl ExtentUnion {
 
     fn unique_bytes(self) -> u64 {
         let mut total = self.private_bytes;
+        for (_, len) in self.encoded_by_phys {
+            total = total.saturating_add(len);
+        }
         for (_, mut spans) in self.ranges_by_dev {
             if spans.is_empty() {
                 continue;
@@ -236,7 +260,7 @@ impl ExtentUnion {
     }
 }
 
-type ExtentList = Vec<(u64, u64, u64)>;
+type ExtentList = Vec<platform::PhysicalExtent>;
 type FileExtents = (PathBuf, u64, Option<ExtentList>);
 type RootExtents = (PathBuf, Vec<FileExtents>);
 
@@ -584,4 +608,68 @@ pub fn dedupe_trees(
         io::ErrorKind::Unsupported,
         "cow-wt dedupe requires Linux kernel FIDEDUPERANGE (in-place deduplication of live files is not supported on macOS/Windows)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExtentUnion;
+    use crate::platform::PhysicalExtent;
+
+    #[test]
+    fn encoded_compressed_extents_do_not_falsely_overlap() {
+        // Two distinct adjacent compressed Btrfs extents: compressed disk size is 16 KiB each
+        // (phys 0x100000 and 0x104000), but FIEMAP reports uncompressed logical length 128 KiB.
+        // An interval union on [phys, phys + len) would falsely merge them and claim savings.
+        let mut u = ExtentUnion::default();
+        let alloc = u.add_extents(&[
+            PhysicalExtent::Encoded {
+                dev: 7,
+                phys: 0x10_0000,
+                len: 131_072,
+            },
+            PhysicalExtent::Encoded {
+                dev: 7,
+                phys: 0x10_4000,
+                len: 131_072,
+            },
+        ]);
+        assert_eq!(alloc, 262_144);
+        assert_eq!(u.unique_bytes(), 262_144);
+    }
+
+    #[test]
+    fn cloned_encoded_and_overlapping_range_extents_deduplicate_accurately() {
+        let mut u = ExtentUnion::default();
+        // Two clones sharing the exact same compressed extent (dev=7, phys=0x200000).
+        let a1 = u.add_extents(&[PhysicalExtent::Encoded {
+            dev: 7,
+            phys: 0x20_0000,
+            len: 131_072,
+        }]);
+        let a2 = u.add_extents(&[PhysicalExtent::Encoded {
+            dev: 7,
+            phys: 0x20_0000,
+            len: 65_536,
+        }]);
+        // Two partially overlapping uncompressed Range extents + two private inline extents.
+        let a3 = u.add_extents(&[
+            PhysicalExtent::Range {
+                dev: 7,
+                start: 1000,
+                len: 4096,
+            },
+            PhysicalExtent::Range {
+                dev: 7,
+                start: 3048,
+                len: 4096,
+            },
+            PhysicalExtent::Private { len: 512 },
+            PhysicalExtent::Private { len: 512 },
+        ]);
+        assert_eq!(a1 + a2 + a3, 131_072 + 65_536 + 4096 + 4096 + 1024);
+        // Encoded deduplicates to max(131072, 65536) = 131072.
+        // Range union: [1000, 5096) U [3048, 7144) = [1000, 7144) = 6144.
+        // Private sums: 1024.
+        assert_eq!(u.unique_bytes(), 131_072 + 6144 + 1024);
+    }
 }
