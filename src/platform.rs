@@ -1389,9 +1389,35 @@ pub struct SafeParentDir {
     dir_path: PathBuf,
 }
 
+/// Read the process umask safely on Unix (via `/proc/self/status` on Linux to avoid mutating
+/// process state; via a mutex-guarded restrictive `umask(0o077)` probe elsewhere).
+#[cfg(unix)]
+fn current_process_umask() -> libc::mode_t {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Umask:") {
+                    if let Ok(val) = u32::from_str_radix(rest.trim(), 8) {
+                        return (val & 0o777) as libc::mode_t;
+                    }
+                }
+            }
+        }
+    }
+    static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let prev = libc::umask(0o077);
+        libc::umask(prev);
+        prev & 0o777
+    }
+}
+
 /// A staged, verified temporary file inside a validated `SafeParentDir`, keeping its open file
-/// descriptor pinned until `publish()` completes. Dropping an unpublished `StagedFile` removes
-/// only its own private temp file (never touching any destination leaf).
+/// descriptor pinned and mode private (`0600`) until `publish()` completes. Dropping an
+/// unpublished `StagedFile` removes only its own private temp file (never touching any
+/// destination leaf).
 pub struct StagedFile {
     parent: SafeParentDir,
     tmp_name: String,
@@ -1402,13 +1428,17 @@ pub struct StagedFile {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    final_mode: libc::mode_t,
     published: bool,
 }
 
 impl StagedFile {
-    /// Atomically rename the staged file into `leaf` while keeping its descriptor open so the
-    /// inode stays pinned, verifying `nlink == 1` and `(dev, ino)` both before and after
-    /// `renameat`. Returns `Ok(true)` only when the verified inode is confirmed at `leaf`.
+    /// Atomically rename the private (`0600`) staged file into `leaf` while keeping its descriptor
+    /// open so the inode stays pinned, verifying `nlink == 1` and `(dev, ino)` both before and
+    /// after `renameat`, then applying `final_mode` (already capped at `0644`/`0755` intersected
+    /// with `!umask`) via `fchmod`. Returns `Ok(true)` only when the verified inode is confirmed
+    /// at `leaf`.
     pub fn publish(mut self) -> io::Result<bool> {
         #[cfg(unix)]
         {
@@ -1451,6 +1481,9 @@ impl StagedFile {
             let post_meta = f.metadata()?;
             let ok = post_meta.nlink() == 1
                 && self.parent.stat_leaf_identity(&self.leaf).ok() == Some((self.dev, self.ino));
+            if ok {
+                let _ = unsafe { libc::fchmod(f.as_raw_fd(), self.final_mode) };
+            }
             Ok(ok)
         }
 
@@ -1846,13 +1879,15 @@ impl SafeParentDir {
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
             })?;
-            // Mode 0o666 is masked by the process umask by the kernel (never widening permissions).
+            // Keep staged temp file strictly private (0o600) through publication, then apply
+            // `0o644 & !umask` after publish so neither `umask 0002` (group-writable staging) nor
+            // restrictive umasks (e.g. `0077`) are violated.
             let fd = unsafe {
                 libc::openat(
                     self.dir_fd.as_raw_fd(),
                     c_tmp.as_ptr(),
                     libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    0o666 as libc::c_uint,
+                    0o600 as libc::c_uint,
                 )
             };
             if fd < 0 {
@@ -1881,6 +1916,7 @@ impl SafeParentDir {
                 drop(f);
                 return Err(e);
             }
+            let final_mode = (0o644 as libc::mode_t) & !current_process_umask();
             Ok(StagedFile {
                 parent: self,
                 tmp_name,
@@ -1888,6 +1924,7 @@ impl SafeParentDir {
                 file: Some(f),
                 dev,
                 ino,
+                final_mode,
                 published: false,
             })
         }
@@ -1952,15 +1989,13 @@ impl SafeParentDir {
             let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
             })?;
-            // Kernel applies process umask to 0o777/0o666 on openat; on macOS fclonefileat
-            // inherits owner-only 0o600 from the store blob and only sets owner +x (0o700) when
-            // executable, never widening group/other permissions.
-            let create_mode: libc::c_uint = if executable { 0o777 } else { 0o666 };
+            // Keep staged files strictly private (0o600) through verification and publication on
+            // both cloned and copied paths, then apply `(0o755|0o644) & !umask` in `publish()`.
+            let base_mode: libc::mode_t = if executable { 0o755 } else { 0o644 };
+            let final_mode: libc::mode_t = base_mode & !current_process_umask();
 
             #[allow(unused_mut)]
             let mut staged_file: Option<File> = None;
-            #[allow(unused_mut)]
-            let mut used_fclonefile = false;
 
             #[cfg(target_os = "macos")]
             {
@@ -1983,8 +2018,11 @@ impl SafeParentDir {
                         )
                     };
                     if fd >= 0 {
-                        staged_file = Some(unsafe { File::from_raw_fd(fd) });
-                        used_fclonefile = true;
+                        let f = unsafe { File::from_raw_fd(fd) };
+                        // Lock staged clone to 0o600 before verification so no other user/group
+                        // can modify it before publish even if the source blob had wider perms.
+                        let _ = unsafe { libc::fchmod(f.as_raw_fd(), 0o600) };
+                        staged_file = Some(f);
                     } else {
                         self.unlink_leaf(&tmp_name);
                     }
@@ -2003,7 +2041,7 @@ impl SafeParentDir {
                                 | libc::O_EXCL
                                 | libc::O_NOFOLLOW
                                 | libc::O_CLOEXEC,
-                            create_mode,
+                            0o600 as libc::c_uint,
                         )
                     };
                     if fd < 0 {
@@ -2049,7 +2087,7 @@ impl SafeParentDir {
             };
             let (expected_dev, expected_ino) = (staged_meta.dev(), staged_meta.ino());
 
-            // Verify SHA-256 and exact length directly on the open staged handle.
+            // Verify SHA-256 and exact length directly on the open 0o600 staged handle.
             let mut hasher = Sha256::new();
             let mut total = 0u64;
             let mut buf = [0u8; 64 * 1024];
@@ -2079,13 +2117,6 @@ impl SafeParentDir {
                 return Ok(None);
             }
 
-            if used_fclonefile && executable {
-                // Store blobs are 0o600; grant only owner execute bit (0o700) without widening
-                // group or world permissions.
-                let cur_mode = (staged_meta.mode() & 0o777) as libc::mode_t;
-                let _ = unsafe { libc::fchmod(staged.as_raw_fd(), cur_mode | 0o100) };
-            }
-
             Ok(Some(StagedFile {
                 parent: self,
                 tmp_name,
@@ -2093,6 +2124,7 @@ impl SafeParentDir {
                 file: Some(staged),
                 dev: expected_dev,
                 ino: expected_ino,
+                final_mode,
                 published: false,
             }))
         }
