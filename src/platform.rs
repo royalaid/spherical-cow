@@ -1607,6 +1607,50 @@ unsafe extern "C" {
         dst: *const libc::c_char,
         flags: libc::c_uint,
     ) -> libc::c_int;
+    fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+    fn acl_set_fd_np(
+        fd: libc::c_int,
+        acl: *mut libc::c_void,
+        acl_type: libc::c_uint,
+    ) -> libc::c_int;
+    fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Strip inherited ACLs and enforce strictly private owner-only mode (`0700` for staging dirs,
+/// `0600` for staged files) on an open Unix descriptor before verification.
+/// - On macOS, clears Darwin `ACL_TYPE_EXTENDED` entries via `acl_set_fd_np` (allowing only
+///   `ENOTSUP`/`EOPNOTSUPP` on filesystems without ACLs) and applies `fchmod`.
+/// - On Linux, `fchmod` to `0600`/`0700` also sets the POSIX `ACL_MASK` to `---`, denying all
+///   effective permissions to any inherited named-user/group ACL entries.
+#[cfg(unix)]
+fn enforce_private_fd(fd: libc::c_int, mode: libc::mode_t) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        const ACL_TYPE_EXTENDED: libc::c_uint = 0x0000_0100;
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) };
+        let err = if rc != 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            acl_free(empty);
+        }
+        if let Some(e) = err {
+            let raw = e.raw_os_error();
+            if raw != Some(libc::ENOTSUP) && raw != Some(libc::EOPNOTSUPP) {
+                return Err(e);
+            }
+        }
+    }
+    if unsafe { libc::fchmod(fd, mode) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl SafeParentDir {
@@ -1990,7 +2034,10 @@ impl SafeParentDir {
                 }
             };
             let (dev, ino) = (meta.dev(), meta.ino());
-            if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+            if let Err(e) = enforce_private_fd(f.as_raw_fd(), 0o600)
+                .and_then(|_| f.write_all(bytes))
+                .and_then(|_| f.flush())
+            {
                 self.unlink_leaf_if_identity(&tmp_name, dev, ino);
                 drop(f);
                 return Err(e);
@@ -2085,15 +2132,15 @@ impl SafeParentDir {
             #[allow(unused_mut)]
             let mut staged_file: Option<File> = None;
 
+            // On macOS, always create a private ACL-stripped 0700 staging subdirectory on the same
+            // filesystem so neither `fclonefileat` nor the `openat` copy fallback can ever inherit
+            // destination-directory ACL write grants or expose pre-verified bytes.
             #[cfg(target_os = "macos")]
             {
                 use std::os::unix::io::OwnedFd;
                 const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
                 const CLONE_NOOWNERCOPY: libc::c_uint = 0x0002;
 
-                // Stage macOS `fclonefileat` inside a private 0700 subdirectory on the same
-                // filesystem so the clone is never visible to group/other users before `fchmod(0600)`
-                // and verification succeed.
                 let sdir_name = format!(
                     ".cow-stage-{}-{}",
                     std::process::id(),
@@ -2102,144 +2149,75 @@ impl SafeParentDir {
                 let c_sdir = CString::new(sdir_name.as_bytes()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "stage dir name contains NUL")
                 })?;
-                if unsafe { libc::mkdirat(self.dir_fd.as_raw_fd(), c_sdir.as_ptr(), 0o700) } == 0 {
-                    let sfd_raw = unsafe {
-                        libc::openat(
+                if unsafe { libc::mkdirat(self.dir_fd.as_raw_fd(), c_sdir.as_ptr(), 0o700) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let sfd_raw = unsafe {
+                    libc::openat(
+                        self.dir_fd.as_raw_fd(),
+                        c_sdir.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if sfd_raw < 0 {
+                    let err = io::Error::last_os_error();
+                    unsafe {
+                        libc::unlinkat(
                             self.dir_fd.as_raw_fd(),
                             c_sdir.as_ptr(),
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            libc::AT_REMOVEDIR,
+                        );
+                    }
+                    return Err(err);
+                }
+                let sfd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
+                if let Err(e) = enforce_private_fd(sfd.as_raw_fd(), 0o700) {
+                    drop(sfd);
+                    unsafe {
+                        libc::unlinkat(
+                            self.dir_fd.as_raw_fd(),
+                            c_sdir.as_ptr(),
+                            libc::AT_REMOVEDIR,
+                        );
+                    }
+                    return Err(e);
+                }
+
+                // Attempt APFS `fclonefileat` inside the ACL-stripped 0700 staging directory.
+                let rc = unsafe {
+                    fclonefileat(
+                        src_file.as_raw_fd(),
+                        sfd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
+                    )
+                };
+                if rc == 0 {
+                    let fd = unsafe {
+                        libc::openat(
+                            sfd.as_raw_fd(),
+                            c_tmp.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                         )
                     };
-                    if sfd_raw >= 0 {
-                        let sfd = unsafe { OwnedFd::from_raw_fd(sfd_raw) };
-                        let mut st_dir: libc::stat = unsafe { std::mem::zeroed() };
-                        let dir_ok = unsafe { libc::fstat(sfd.as_raw_fd(), &mut st_dir) } == 0
-                            && (st_dir.st_mode & 0o077) == 0
-                            && unsafe { libc::fchmod(sfd.as_raw_fd(), 0o700) } == 0;
-                        if dir_ok {
-                            let rc = unsafe {
-                                fclonefileat(
-                                    src_file.as_raw_fd(),
-                                    sfd.as_raw_fd(),
-                                    c_tmp.as_ptr(),
-                                    CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
-                                )
-                            };
-                            if rc == 0 {
-                                let fd = unsafe {
-                                    libc::openat(
-                                        sfd.as_raw_fd(),
-                                        c_tmp.as_ptr(),
-                                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                                    )
-                                };
-                                if fd >= 0 {
-                                    let f = unsafe { File::from_raw_fd(fd) };
-                                    // Require 0o600 hardening to succeed before verification.
-                                    if unsafe { libc::fchmod(f.as_raw_fd(), 0o600) } == 0 {
-                                        stage_dir = Some((sfd, sdir_name));
-                                        staged_file = Some(f);
-                                    } else {
-                                        drop(f);
-                                        unsafe {
-                                            libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
-                                        }
-                                        drop(sfd);
-                                        unsafe {
-                                            libc::unlinkat(
-                                                self.dir_fd.as_raw_fd(),
-                                                c_sdir.as_ptr(),
-                                                libc::AT_REMOVEDIR,
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    unsafe {
-                                        libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
-                                    }
-                                    drop(sfd);
-                                    unsafe {
-                                        libc::unlinkat(
-                                            self.dir_fd.as_raw_fd(),
-                                            c_sdir.as_ptr(),
-                                            libc::AT_REMOVEDIR,
-                                        );
-                                    }
-                                }
-                            } else {
-                                drop(sfd);
-                                unsafe {
-                                    libc::unlinkat(
-                                        self.dir_fd.as_raw_fd(),
-                                        c_sdir.as_ptr(),
-                                        libc::AT_REMOVEDIR,
-                                    );
-                                }
-                            }
+                    if fd >= 0 {
+                        let f = unsafe { File::from_raw_fd(fd) };
+                        if enforce_private_fd(f.as_raw_fd(), 0o600).is_ok() {
+                            staged_file = Some(f);
                         } else {
-                            drop(sfd);
+                            drop(f);
                             unsafe {
-                                libc::unlinkat(
-                                    self.dir_fd.as_raw_fd(),
-                                    c_sdir.as_ptr(),
-                                    libc::AT_REMOVEDIR,
-                                );
+                                libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
                             }
                         }
                     } else {
                         unsafe {
-                            libc::unlinkat(
-                                self.dir_fd.as_raw_fd(),
-                                c_sdir.as_ptr(),
-                                libc::AT_REMOVEDIR,
-                            );
+                            libc::unlinkat(sfd.as_raw_fd(), c_tmp.as_ptr(), 0);
                         }
                     }
                 }
+                stage_dir = Some((sfd, sdir_name));
             }
-
-            let mut staged = match staged_file {
-                Some(f) => f,
-                None => {
-                    let fd = unsafe {
-                        libc::openat(
-                            self.dir_fd.as_raw_fd(),
-                            c_tmp.as_ptr(),
-                            libc::O_RDWR
-                                | libc::O_CREAT
-                                | libc::O_EXCL
-                                | libc::O_NOFOLLOW
-                                | libc::O_CLOEXEC,
-                            0o600 as libc::c_uint,
-                        )
-                    };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let mut f = unsafe { File::from_raw_fd(fd) };
-                    let mut cloned = false;
-                    #[cfg(target_os = "linux")]
-                    {
-                        const FICLONE: libc::c_ulong = 0x4004_9409;
-                        let rc = unsafe {
-                            libc::ioctl(f.as_raw_fd(), FICLONE as _, src_file.as_raw_fd())
-                        };
-                        if rc == 0 {
-                            cloned = true;
-                        }
-                    }
-                    if !cloned {
-                        src_file.seek(SeekFrom::Start(0))?;
-                        if let Err(e) = io::copy(&mut src_file, &mut f) {
-                            drop(f);
-                            self.unlink_leaf(&tmp_name);
-                            return Err(e);
-                        }
-                    }
-                    f.seek(SeekFrom::Start(0))?;
-                    f
-                }
-            };
 
             let active_dir_fd = match &stage_dir {
                 Some((fd, _)) => fd.as_raw_fd(),
@@ -2253,6 +2231,71 @@ impl SafeParentDir {
                             libc::unlinkat(parent_fd, c_name.as_ptr(), libc::AT_REMOVEDIR);
                         }
                     }
+                }
+            };
+
+            let mut staged = match staged_file {
+                Some(f) => f,
+                None => {
+                    let fd = unsafe {
+                        libc::openat(
+                            active_dir_fd,
+                            c_tmp.as_ptr(),
+                            libc::O_RDWR
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600 as libc::c_uint,
+                        )
+                    };
+                    if fd < 0 {
+                        let err = io::Error::last_os_error();
+                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
+                        return Err(err);
+                    }
+                    let mut f = unsafe { File::from_raw_fd(fd) };
+                    if let Err(e) = enforce_private_fd(f.as_raw_fd(), 0o600) {
+                        drop(f);
+                        unsafe {
+                            libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
+                        }
+                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
+                        return Err(e);
+                    }
+                    let mut cloned = false;
+                    #[cfg(target_os = "linux")]
+                    {
+                        const FICLONE: libc::c_ulong = 0x4004_9409;
+                        let rc = unsafe {
+                            libc::ioctl(f.as_raw_fd(), FICLONE as _, src_file.as_raw_fd())
+                        };
+                        if rc == 0 {
+                            cloned = true;
+                        }
+                    }
+                    if !cloned {
+                        if let Err(e) = src_file
+                            .seek(SeekFrom::Start(0))
+                            .and_then(|_| io::copy(&mut src_file, &mut f).map(|_| ()))
+                        {
+                            drop(f);
+                            unsafe {
+                                libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
+                            }
+                            cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
+                            return Err(e);
+                        }
+                    }
+                    if let Err(e) = f.seek(SeekFrom::Start(0)) {
+                        drop(f);
+                        unsafe {
+                            libc::unlinkat(active_dir_fd, c_tmp.as_ptr(), 0);
+                        }
+                        cleanup_stage(self.dir_fd.as_raw_fd(), stage_dir);
+                        return Err(e);
+                    }
+                    f
                 }
             };
 
