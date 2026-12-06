@@ -185,8 +185,8 @@ fn to_mib(bytes: u64) -> f64 {
 ///   so hardlinks to the same inode are counted once while distinct inodes are never merged.
 #[derive(Default)]
 struct ExtentUnion {
-    ranges_by_dev: HashMap<u64, Vec<(u64, u64)>>,
-    encoded_by_phys: HashMap<(u64, u64), u64>,
+    ranges_by_dev: HashMap<platform::ExtentDevice, Vec<(u64, u64)>>,
+    encoded_by_phys: HashMap<(platform::ExtentDevice, u64), u64>,
     private_by_inode_logical: HashMap<(u64, u64, u64), u64>,
     fallback_bytes: u64,
 }
@@ -325,7 +325,8 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
         per_root_files.push((root.clone(), files));
     }
 
-    // Query physical extents in parallel across all files.
+    // Query physical extents in parallel across all files with a scan-scoped Btrfs UUID cache.
+    let dev_cache = platform::ExtentDeviceCache::default();
     let queried: Vec<RootExtents> = per_root_files
         .into_iter()
         .map(|(root, files)| {
@@ -333,7 +334,7 @@ pub fn cow_du(roots: &[PathBuf]) -> io::Result<DuReport> {
                 .into_par_iter()
                 .map(|(p, len)| {
                     let exts = if len > 0 {
-                        platform::file_physical_extents(&p)
+                        platform::file_physical_extents_cached(&p, Some(&dev_cache))
                     } else {
                         Some(Vec::new())
                     };
@@ -629,22 +630,23 @@ pub fn dedupe_trees(
 #[cfg(test)]
 mod tests {
     use super::ExtentUnion;
-    use crate::platform::PhysicalExtent;
+    use crate::platform::{ExtentDevice, PhysicalExtent};
 
     #[test]
     fn encoded_compressed_extents_do_not_falsely_overlap() {
         // Two distinct adjacent compressed Btrfs extents: compressed disk size is 16 KiB each
         // (phys 0x100000 and 0x104000), but FIEMAP reports uncompressed logical length 128 KiB.
         // An interval union on [phys, phys + len) would falsely merge them and claim savings.
+        let dev = ExtentDevice::BtrfsUuid([1u8; 16]);
         let mut u = ExtentUnion::default();
         let alloc = u.add_extents(&[
             PhysicalExtent::Encoded {
-                dev: 7,
+                dev,
                 phys: 0x10_0000,
                 len: 131_072,
             },
             PhysicalExtent::Encoded {
-                dev: 7,
+                dev,
                 phys: 0x10_4000,
                 len: 131_072,
             },
@@ -655,27 +657,28 @@ mod tests {
 
     #[test]
     fn cloned_encoded_and_overlapping_range_extents_deduplicate_accurately() {
+        let dev = ExtentDevice::OsDev(7);
         let mut u = ExtentUnion::default();
         // Two clones sharing the exact same compressed extent (dev=7, phys=0x200000).
         let a1 = u.add_extents(&[PhysicalExtent::Encoded {
-            dev: 7,
+            dev,
             phys: 0x20_0000,
             len: 131_072,
         }]);
         let a2 = u.add_extents(&[PhysicalExtent::Encoded {
-            dev: 7,
+            dev,
             phys: 0x20_0000,
             len: 65_536,
         }]);
         // Two partially overlapping uncompressed Range extents + hardlinked & distinct Private extents.
         let a3 = u.add_extents(&[
             PhysicalExtent::Range {
-                dev: 7,
+                dev,
                 start: 1000,
                 len: 4096,
             },
             PhysicalExtent::Range {
-                dev: 7,
+                dev,
                 start: 3048,
                 len: 4096,
             },
