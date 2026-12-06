@@ -949,10 +949,7 @@ mod macos {
     /// Query physical extents on APFS via `fcntl(F_LOG2PHYS_EXT)` using `libc::log2phys`
     /// (which matches Darwin's `#pragma pack(4)` ABI layout) so shared `clonefile` blocks are
     /// counted once.
-    pub fn file_physical_extents(
-        path: &Path,
-        cache: Option<&super::ExtentDeviceCache>,
-    ) -> Option<Vec<super::PhysicalExtent>> {
+    pub fn file_physical_extents(path: &Path) -> Option<Vec<super::PhysicalExtent>> {
         use std::os::unix::io::AsRawFd;
 
         let file = fs::File::open(path).ok()?;

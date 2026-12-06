@@ -507,6 +507,13 @@ fn pool_lock_path(bucket: &Path) -> PathBuf {
     bucket.join(".pool.lock")
 }
 
+/// Shared/exclusive lifecycle lock coordinating `claim_pool_slot` (shared, sub-ms) against
+/// `prune_bucket` discarding pool directories (nonblocking exclusive), without blocking foreground
+/// claims behind background `fill_pool_for_seed` clones.
+fn pool_lifecycle_lock_path(bucket: &Path) -> PathBuf {
+    bucket.join(".pool-lifecycle.lock")
+}
+
 fn claim_lock_path(pdir: &Path, slot_id: &str) -> PathBuf {
     pdir.join(format!(".claim-{slot_id}.lock"))
 }
@@ -689,6 +696,7 @@ impl PoolClaim {
 /// slot directory, renaming works on Windows as well as Unix and leaves zero race window against
 /// concurrent refill/prune reaping.
 fn claim_pool_slot(bucket: &Path, tree: &str, fp: &str) -> Option<PoolClaim> {
+    let _lifecycle = platform::FileLock::lock_shared(&pool_lifecycle_lock_path(bucket)).ok()?;
     let pdir = pool_dir_for(bucket, tree, fp);
     let rd = fs::read_dir(&pdir).ok()?;
     let mut candidates: Vec<(String, PathBuf)> = rd
@@ -846,12 +854,22 @@ pub fn prune_bucket(bucket: &Path) {
         keep_keys.insert(format!("{}-{}", kept.tree, kept.fingerprint));
     }
     let stale_entries: Vec<CacheEntry> = entries.into_iter().skip(KEEP_PER_REPO).collect();
-    // Acquire the stable bucket-level `.pool.lock` nonblockingly before touching pool directories
-    // or `.building-*` slots so prune never invalidates a live refill's lock or deletes its work.
+    // Acquire both the bucket-level `.pool.lock` (vs `fill_pool_for_seed`) and
+    // `.pool-lifecycle.lock` (vs `claim_pool_slot`) nonblockingly before discarding pool
+    // directories so no checkout can claim a ready slot between `has_active_pool_claim` and
+    // `discard_atomic`.
     let pool_guard = platform::FileLock::lock(&pool_lock_path(bucket), true)
         .ok()
         .flatten();
-    if pool_guard.is_some() {
+    let lifecycle_guard = if pool_guard.is_some() {
+        platform::FileLock::lock(&pool_lifecycle_lock_path(bucket), true)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let can_prune_pools = pool_guard.is_some() && lifecycle_guard.is_some();
+    if can_prune_pools {
         for stale in &stale_entries {
             let pdir = pool_dir_for(bucket, &stale.tree, &stale.fingerprint);
             if pdir.exists() && !has_active_pool_claim(&pdir) {
@@ -864,7 +882,7 @@ pub fn prune_bucket(bucket: &Path) {
     }
 
     // Prune orphaned pool dirs and abandoned `.building-*` / `.claimed-*` slots.
-    if let Some(_pg) = pool_guard {
+    if can_prune_pools {
         let pool_root = bucket.join("pool");
         if let Ok(rd) = fs::read_dir(&pool_root) {
             for seed_pool in rd.flatten() {
@@ -883,6 +901,8 @@ pub fn prune_bucket(bucket: &Path) {
             }
         }
     }
+    drop(lifecycle_guard);
+    drop(pool_guard);
 }
 
 fn log_event(cache_dir: &Path, val: serde_json::Value) {
