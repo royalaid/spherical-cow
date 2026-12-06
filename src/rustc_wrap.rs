@@ -390,7 +390,7 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
-        if a == "-g" {
+        if matches!(a, "-g" | "-gO" | "-Og") {
             has_debuginfo = true;
             i += 1;
             continue;
@@ -490,51 +490,57 @@ fn parse_rustc_args(compiler: &OsStr, args: &[OsString]) -> Option<ParsedRustc> 
             i += 1;
             continue;
         }
-        if a == "-C" {
-            if let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) {
-                if let Some(ef) = val.strip_prefix("extra-filename=") {
-                    extra_filename = ef.to_string();
-                } else if val.starts_with("incremental=") {
-                    incremental_arg_indices.push(i);
-                    incremental_arg_indices.push(i + 1);
-                } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
-                    has_custom_link_args = true;
-                } else if val.starts_with("linker=") || val.starts_with("linker-flavor=") {
-                    has_custom_linker = true;
-                } else if let Some(d) = val.strip_prefix("debuginfo=") {
-                    has_debuginfo = !matches!(d, "0" | "none");
-                } else if let Some(sd) = val.strip_prefix("split-debuginfo=") {
-                    split_debuginfo = Some(sd.to_string());
-                } else if val.starts_with("instrument-coverage")
-                    || val.starts_with("profile-generate")
-                    || val.starts_with("profile-use")
-                {
-                    unsupported = true;
+        if a == "-C"
+            || (a.starts_with("-C") && a.len() > 2)
+            || a == "--codegen"
+            || a.starts_with("--codegen=")
+        {
+            let separate = a == "-C" || a == "--codegen";
+            let maybe_val = if separate {
+                args.get(i + 1).and_then(|v| v.to_str())
+            } else {
+                a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen="))
+            };
+            if let Some(val) = maybe_val {
+                let (raw_key, opt_val) = match val.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (val, None),
+                };
+                // rustc accepts both `-` and `_` interchangeably in `-C` option names.
+                let key = raw_key.replace('_', "-");
+                match key.as_str() {
+                    "extra-filename" => {
+                        if let Some(ef) = opt_val {
+                            extra_filename = ef.to_string();
+                        }
+                    }
+                    "incremental" => {
+                        incremental_arg_indices.push(i);
+                        if separate {
+                            incremental_arg_indices.push(i + 1);
+                        }
+                    }
+                    "link-arg" | "link-args" => {
+                        has_custom_link_args = true;
+                    }
+                    "linker" | "linker-flavor" => {
+                        has_custom_linker = true;
+                    }
+                    "debuginfo" => {
+                        has_debuginfo = !matches!(opt_val, Some("0" | "none"));
+                    }
+                    "split-debuginfo" => {
+                        if let Some(sd) = opt_val {
+                            split_debuginfo = Some(sd.to_string());
+                        }
+                    }
+                    "instrument-coverage" | "profile-generate" | "profile-use" => {
+                        unsupported = true;
+                    }
+                    _ => {}
                 }
             }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = a.strip_prefix("-C") {
-            if let Some(ef) = val.strip_prefix("extra-filename=") {
-                extra_filename = ef.to_string();
-            } else if val.starts_with("incremental=") {
-                incremental_arg_indices.push(i);
-            } else if val.starts_with("link-arg=") || val.starts_with("link-args=") {
-                has_custom_link_args = true;
-            } else if val.starts_with("linker=") || val.starts_with("linker-flavor=") {
-                has_custom_linker = true;
-            } else if let Some(d) = val.strip_prefix("debuginfo=") {
-                has_debuginfo = !matches!(d, "0" | "none");
-            } else if let Some(sd) = val.strip_prefix("split-debuginfo=") {
-                split_debuginfo = Some(sd.to_string());
-            } else if val.starts_with("instrument-coverage")
-                || val.starts_with("profile-generate")
-                || val.starts_with("profile-use")
-            {
-                unsupported = true;
-            }
-            i += 1;
+            i += if separate { 2 } else { 1 };
             continue;
         }
         if a == "--extern" {
