@@ -181,12 +181,14 @@ fn to_mib(bytes: u64) -> f64 {
 ///   where `fe_length` is uncompressed logical length) are deduplicated by exact `(dev, phys)`
 ///   start offset rather than interval-merged so distinct adjacent compressed extents never
 ///   falsely overlap;
-/// - `PhysicalExtent::Private` inline/delalloc extents are summed without cross-inode merging.
+/// - `PhysicalExtent::Private` inline/delalloc extents are deduplicated by `(dev, ino, logical)`
+///   so hardlinks to the same inode are counted once while distinct inodes are never merged.
 #[derive(Default)]
 struct ExtentUnion {
     ranges_by_dev: HashMap<u64, Vec<(u64, u64)>>,
     encoded_by_phys: HashMap<(u64, u64), u64>,
-    private_bytes: u64,
+    private_by_inode_logical: HashMap<(u64, u64, u64), u64>,
+    fallback_bytes: u64,
 }
 
 impl ExtentUnion {
@@ -215,12 +217,23 @@ impl ExtentUnion {
                         *slot = len;
                     }
                 }
-                platform::PhysicalExtent::Private { len } => {
+                platform::PhysicalExtent::Private {
+                    dev,
+                    ino,
+                    logical,
+                    len,
+                } => {
                     if len == 0 {
                         continue;
                     }
                     file_alloc = file_alloc.saturating_add(len);
-                    self.private_bytes = self.private_bytes.saturating_add(len);
+                    let slot = self
+                        .private_by_inode_logical
+                        .entry((dev, ino, logical))
+                        .or_insert(0);
+                    if len > *slot {
+                        *slot = len;
+                    }
                 }
             }
         }
@@ -228,11 +241,14 @@ impl ExtentUnion {
     }
 
     fn add_fallback(&mut self, bytes: u64) {
-        self.private_bytes = self.private_bytes.saturating_add(bytes);
+        self.fallback_bytes = self.fallback_bytes.saturating_add(bytes);
     }
 
     fn unique_bytes(self) -> u64 {
-        let mut total = self.private_bytes;
+        let mut total = self.fallback_bytes;
+        for (_, len) in self.private_by_inode_logical {
+            total = total.saturating_add(len);
+        }
         for (_, len) in self.encoded_by_phys {
             total = total.saturating_add(len);
         }
@@ -651,7 +667,7 @@ mod tests {
             phys: 0x20_0000,
             len: 65_536,
         }]);
-        // Two partially overlapping uncompressed Range extents + two private inline extents.
+        // Two partially overlapping uncompressed Range extents + hardlinked & distinct Private extents.
         let a3 = u.add_extents(&[
             PhysicalExtent::Range {
                 dev: 7,
@@ -663,13 +679,31 @@ mod tests {
                 start: 3048,
                 len: 4096,
             },
-            PhysicalExtent::Private { len: 512 },
-            PhysicalExtent::Private { len: 512 },
+            // Hardlink 1 and Hardlink 2 of the same inode (dev=7, ino=42, logical=0): counted once!
+            PhysicalExtent::Private {
+                dev: 7,
+                ino: 42,
+                logical: 0,
+                len: 512,
+            },
+            PhysicalExtent::Private {
+                dev: 7,
+                ino: 42,
+                logical: 0,
+                len: 512,
+            },
+            // Separate inode (dev=7, ino=43): counted separately!
+            PhysicalExtent::Private {
+                dev: 7,
+                ino: 43,
+                logical: 0,
+                len: 512,
+            },
         ]);
-        assert_eq!(a1 + a2 + a3, 131_072 + 65_536 + 4096 + 4096 + 1024);
+        assert_eq!(a1 + a2 + a3, 131_072 + 65_536 + 4096 + 4096 + 1536);
         // Encoded deduplicates to max(131072, 65536) = 131072.
         // Range union: [1000, 5096) U [3048, 7144) = [1000, 7144) = 6144.
-        // Private sums: 1024.
+        // Private deduplicates hardlinks of ino 42 -> 512 + 512 (ino 43) = 1024.
         assert_eq!(u.unique_bytes(), 131_072 + 6144 + 1024);
     }
 }

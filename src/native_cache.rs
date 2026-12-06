@@ -427,7 +427,9 @@ fn run_driver(name: &str, args: &[OsString]) -> ExitCode {
         let out_root = abs_output.parent().unwrap_or_else(|| Path::new("."));
         if store
             .restore_blob_to_file(&manifest.blob_sha256, manifest.size, out_root, &abs_output, false)
-            .unwrap_or(false)
+            .ok()
+            .flatten()
+            .is_some()
         {
             if env::var("COW_WT_VERBOSE").as_deref() == Ok("1") {
                 eprintln!("cow-wt: native hit {}", parsed.source.display());

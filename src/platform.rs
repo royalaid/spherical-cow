@@ -194,6 +194,15 @@ pub fn touch_mtime_now(path: &Path) {
     }
 }
 
+/// Update mtime of an existing regular file strictly beneath `root`, verifying every directory
+/// component from `root` to `path` via open directory handles (`O_DIRECTORY | O_NOFOLLOW` on Unix)
+/// so symlinked parents are never followed.
+pub fn touch_mtime_under_root(root: &Path, path: &Path) {
+    if let Ok((parent, leaf)) = SafeParentDir::open_existing(root, path) {
+        let _ = parent.touch_leaf_mtime(&leaf);
+    }
+}
+
 /// Resolve the cache directory for a given target worktree path (or default).
 ///
 /// On Windows, when `GIT_COW_CACHE_DIR` is not set, places `.cow-wt-cache` on the target's own
@@ -322,14 +331,47 @@ impl FileLock {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?;
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let leaf = path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "lock path missing file name")
+            })?;
+            let c_parent = CString::new(parent.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte")
+            })?;
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL byte")
+            })?;
+
+            let dir_raw = unsafe {
+                libc::open(
+                    c_parent.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if dir_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+            let file_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if file_raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(file_raw) };
             let meta = file.metadata()?;
             if !meta.is_file() {
                 return Err(io::Error::new(
@@ -607,6 +649,7 @@ mod linux {
             return Some(Vec::new());
         }
         let dev = meta.dev();
+        let ino = meta.ino();
 
         let mut out = Vec::new();
         let mut start = 0u64;
@@ -638,7 +681,12 @@ mod linux {
                     != 0
                     || ext.fe_physical == 0;
                 if is_private {
-                    out.push(super::PhysicalExtent::Private { len: ext.fe_length });
+                    out.push(super::PhysicalExtent::Private {
+                        dev,
+                        ino,
+                        logical: ext.fe_logical,
+                        len: ext.fe_length,
+                    });
                 } else if (ext.fe_flags & FIEMAP_EXTENT_ENCODED) != 0 {
                     out.push(super::PhysicalExtent::Encoded {
                         dev,
@@ -1330,89 +1378,646 @@ pub fn set_private_file_perms(path: &Path, executable: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Verify that `root` is an existing real directory (not a symlink), that `dst` stays strictly
-/// beneath `root` using normal path components only, that no directory component from `root`
-/// down to `dst.parent()` is a symlink (creating missing directories one component at a time),
-/// and that `dst` itself (if present) is not a symlink or directory.
-pub fn ensure_safe_parent_under_root(root: &Path, dst: &Path) -> io::Result<()> {
-    let rel = dst.strip_prefix(root).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "destination {} escapes output root {}",
-                dst.display(),
-                root.display()
-            ),
-        )
-    })?;
-    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
-    for c in rel.components() {
-        match c {
-            std::path::Component::Normal(seg) => comps.push(seg),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unsafe relative destination path: {}", dst.display()),
-                ));
-            }
-        }
-    }
-    if comps.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("destination equals output root: {}", dst.display()),
-        ));
-    }
+/// Validated handle to a parent directory strictly beneath a trusted `root` directory.
+/// On Unix, holds an open `O_DIRECTORY | O_NOFOLLOW` file descriptor so staging, verification,
+/// atomic publication (`renameat`), mtime updates, and rollback cleanup (`unlinkat`) operate
+/// relative to the open directory handle without ever re-resolving parent path components.
+pub struct SafeParentDir {
+    #[cfg(unix)]
+    dir_fd: std::os::unix::io::OwnedFd,
+    #[cfg(not(unix))]
+    dir_path: PathBuf,
+}
 
-    let root_meta = fs::symlink_metadata(root)?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing symlink or non-directory output root: {}", root.display()),
-        ));
-    }
+/// Handle to a published file inside a validated `SafeParentDir`, allowing TOCTOU-free rollback
+/// cleanup via `unlinkat` without re-resolving parent paths.
+pub struct PublishedHandle {
+    parent: SafeParentDir,
+    leaf: String,
+}
 
-    let mut cur = root.to_path_buf();
-    for seg in &comps[..comps.len() - 1] {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "refusing symlink or non-directory parent component: {}",
-                            cur.display()
-                        ),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
-                let meta = fs::symlink_metadata(&cur)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing symlink component after create: {}", cur.display()),
-                    ));
-                }
-            }
-            Err(e) => return Err(e),
-        }
+impl PublishedHandle {
+    pub fn unlink(&self) {
+        self.parent.unlink_leaf(&self.leaf);
     }
+}
 
-    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-        if dst_meta.file_type().is_symlink() || dst_meta.is_dir() {
-            return Err(io::Error::new(
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn fclonefileat(
+        srcfd: libc::c_int,
+        dst_dirfd: libc::c_int,
+        dst: *const libc::c_char,
+        flags: libc::c_uint,
+    ) -> libc::c_int;
+}
+
+impl SafeParentDir {
+    fn split_relative_under_root<'a>(
+        root: &Path,
+        dst: &'a Path,
+    ) -> io::Result<(Vec<&'a std::ffi::OsStr>, String)> {
+        let rel = dst.strip_prefix(root).map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "refusing symlink or directory destination: {}",
-                    dst.display()
+                    "destination {} escapes root {}",
+                    dst.display(),
+                    root.display()
                 ),
+            )
+        })?;
+        let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(seg) => comps.push(seg),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unsafe relative destination path: {}", dst.display()),
+                    ));
+                }
+            }
+        }
+        if comps.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("destination equals root: {}", dst.display()),
             ));
         }
+        let leaf = comps
+            .pop()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 leaf file name")
+            })?
+            .to_string();
+        Ok((comps, leaf))
     }
-    Ok(())
+
+    /// Walk `root` down to `dst.parent()` without creating missing directories, refusing any
+    /// symlink component along the way.
+    pub fn open_existing(root: &Path, dst: &Path) -> io::Result<(Self, String)> {
+        Self::open_internal(root, dst, false)
+    }
+
+    /// Walk `root` down to `dst.parent()`, creating missing subdirectories step-by-step via
+    /// `mkdirat` (Unix) / `create_dir` (Windows) and refusing any symlink component along the way.
+    pub fn open_or_create(root: &Path, dst: &Path) -> io::Result<(Self, String)> {
+        Self::open_internal(root, dst, true)
+    }
+
+    fn open_internal(root: &Path, dst: &Path, create_missing: bool) -> io::Result<(Self, String)> {
+        let (parent_segs, leaf) = Self::split_relative_under_root(root, dst)?;
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+            let c_root = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "root path contains NUL byte")
+            })?;
+            let raw = unsafe {
+                libc::open(
+                    c_root.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+            for seg in parent_segs {
+                let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path segment contains NUL")
+                })?;
+                let mut next = unsafe {
+                    libc::openat(
+                        cur_fd.as_raw_fd(),
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next < 0 {
+                    let err = io::Error::last_os_error();
+                    if create_missing && err.kind() == io::ErrorKind::NotFound {
+                        let mrc = unsafe { libc::mkdirat(cur_fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+                        if mrc != 0 {
+                            let merr = io::Error::last_os_error();
+                            if merr.kind() != io::ErrorKind::AlreadyExists {
+                                return Err(merr);
+                            }
+                        }
+                        next = unsafe {
+                            libc::openat(
+                                cur_fd.as_raw_fd(),
+                                c_seg.as_ptr(),
+                                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            )
+                        };
+                        if next < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                cur_fd = unsafe { OwnedFd::from_raw_fd(next) };
+            }
+            Ok((Self { dir_fd: cur_fd }, leaf))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let root_meta = fs::symlink_metadata(root)?;
+            if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-directory root: {}", root.display()),
+                ));
+            }
+            let mut cur = root.to_path_buf();
+            for seg in parent_segs {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("refusing symlink or non-directory component: {}", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(e) if create_missing && e.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)?;
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("refusing symlink component after create: {}", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((Self { dir_path: cur }, leaf))
+        }
+    }
+
+    fn reject_symlink_or_dir_leaf(&self, leaf: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL byte")
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK || kind == libc::S_IFDIR {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink or directory destination: {leaf}"),
+                    ));
+                }
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let p = self.dir_path.join(leaf);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing symlink or directory destination: {}", p.display()),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Open an existing regular leaf file for reading relative to this validated directory handle.
+    pub fn open_leaf_readonly(&self, leaf: &str) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL byte")
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            open_file_nofollow(&self.dir_path.join(leaf))
+        }
+    }
+
+    /// Update mtime of an existing regular leaf file relative to this validated directory handle.
+    pub fn touch_leaf_mtime(&self, leaf: &str) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL byte")
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            if file.metadata()?.is_file() {
+                file.set_modified(SystemTime::now())?;
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let p = self.dir_path.join(leaf);
+            let meta = fs::symlink_metadata(&p)?;
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let f = fs::OpenOptions::new().write(true).open(&p)?;
+                f.set_modified(SystemTime::now())?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn unlink_leaf(&self, leaf: &str) {
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+
+            if let Ok(c_leaf) = CString::new(leaf.as_bytes()) {
+                unsafe {
+                    libc::unlinkat(self.dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(self.dir_path.join(leaf));
+        }
+    }
+
+    /// Atomically write `bytes` into `leaf` relative to this validated directory handle, returning
+    /// a `PublishedHandle` for handle-relative rollback cleanup if a subsequent step fails.
+    pub fn write_atomic_bytes(self, leaf: &str, bytes: &[u8]) -> io::Result<PublishedHandle> {
+        use std::io::Write as _;
+
+        self.reject_symlink_or_dir_leaf(leaf)?;
+        let tmp_name = format!(
+            ".cow-tmp-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
+            })?;
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL")
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    self.dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let write_res = (|| -> io::Result<()> {
+                let mut f = unsafe { File::from_raw_fd(fd) };
+                f.write_all(bytes)?;
+                f.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                self.unlink_leaf(&tmp_name);
+                return Err(e);
+            }
+            let rc = unsafe {
+                libc::renameat(
+                    self.dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                self.unlink_leaf(&tmp_name);
+                return Err(err);
+            }
+            Ok(PublishedHandle {
+                parent: self,
+                leaf: leaf.to_string(),
+            })
+        }
+
+        #[cfg(not(unix))]
+        {
+            let tmp_path = self.dir_path.join(&tmp_name);
+            let dst_path = self.dir_path.join(leaf);
+            {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                f.write_all(bytes)?;
+                f.flush()?;
+            }
+            if fs::rename(&tmp_path, &dst_path).is_err() {
+                let _ = fs::remove_file(&dst_path);
+                if let Err(e) = fs::rename(&tmp_path, &dst_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+            Ok(PublishedHandle {
+                parent: self,
+                leaf: leaf.to_string(),
+            })
+        }
+    }
+
+    /// Stage a CoW-cloned copy of `src_file` into a private temp file relative to this validated
+    /// directory handle, verify its exact SHA-256 + byte length on the staged open handle, apply
+    /// permissions, and atomically publish into `leaf` via `renameat`.
+    /// Returns `Ok(Some(PublishedHandle))` on verified publish, `Ok(None)` on hash/size mismatch
+    /// (never exposing unverified bytes at `leaf`).
+    pub fn clone_verify_and_publish(
+        self,
+        src_path: &Path,
+        mut src_file: File,
+        leaf: &str,
+        expected_sha: &str,
+        expected_size: u64,
+        executable: bool,
+    ) -> io::Result<Option<PublishedHandle>> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        self.reject_symlink_or_dir_leaf(leaf)?;
+        let tmp_name = format!(
+            ".cow-restore-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+
+            let _ = src_path;
+            let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL")
+            })?;
+            let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "leaf contains NUL")
+            })?;
+            let mode: libc::mode_t = if executable { 0o755 } else { 0o644 };
+
+            #[allow(unused_mut)]
+            let mut staged_file: Option<File> = None;
+
+            #[cfg(target_os = "macos")]
+            {
+                const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
+                const CLONE_NOOWNERCOPY: libc::c_uint = 0x0002;
+                let rc = unsafe {
+                    fclonefileat(
+                        src_file.as_raw_fd(),
+                        self.dir_fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        CLONE_NOFOLLOW | CLONE_NOOWNERCOPY,
+                    )
+                };
+                if rc == 0 {
+                    let fd = unsafe {
+                        libc::openat(
+                            self.dir_fd.as_raw_fd(),
+                            c_tmp.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd >= 0 {
+                        staged_file = Some(unsafe { File::from_raw_fd(fd) });
+                    } else {
+                        self.unlink_leaf(&tmp_name);
+                    }
+                }
+            }
+
+            let mut staged = match staged_file {
+                Some(f) => f,
+                None => {
+                    let fd = unsafe {
+                        libc::openat(
+                            self.dir_fd.as_raw_fd(),
+                            c_tmp.as_ptr(),
+                            libc::O_RDWR
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            mode as libc::c_uint,
+                        )
+                    };
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let mut f = unsafe { File::from_raw_fd(fd) };
+                    let mut cloned = false;
+                    #[cfg(target_os = "linux")]
+                    {
+                        const FICLONE: libc::c_ulong = 0x4004_9409;
+                        let rc = unsafe {
+                            libc::ioctl(f.as_raw_fd(), FICLONE as _, src_file.as_raw_fd())
+                        };
+                        if rc == 0 {
+                            cloned = true;
+                        }
+                    }
+                    if !cloned {
+                        src_file.seek(SeekFrom::Start(0))?;
+                        if let Err(e) = io::copy(&mut src_file, &mut f) {
+                            drop(f);
+                            self.unlink_leaf(&tmp_name);
+                            return Err(e);
+                        }
+                    }
+                    f.seek(SeekFrom::Start(0))?;
+                    f
+                }
+            };
+
+            // Verify SHA-256 and exact length directly on the open staged handle.
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match staged.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        total += n as u64;
+                    }
+                    Err(e) => {
+                        drop(staged);
+                        self.unlink_leaf(&tmp_name);
+                        return Err(e);
+                    }
+                }
+            }
+            let digest = hasher.finalize();
+            let mut actual_sha = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut actual_sha, "{b:02x}");
+            }
+            if total != expected_size || actual_sha != expected_sha {
+                drop(staged);
+                self.unlink_leaf(&tmp_name);
+                return Ok(None);
+            }
+
+            let _ = unsafe { libc::fchmod(staged.as_raw_fd(), mode) };
+            drop(staged);
+
+            let rc = unsafe {
+                libc::renameat(
+                    self.dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                self.unlink_leaf(&tmp_name);
+                return Err(err);
+            }
+            Ok(Some(PublishedHandle {
+                parent: self,
+                leaf: leaf.to_string(),
+            }))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let _ = (src_file, executable);
+            let tmp_path = self.dir_path.join(&tmp_name);
+            let dst_path = self.dir_path.join(leaf);
+            if cow_clone_file(src_path, &tmp_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(None);
+            }
+            let mut staged = match open_file_nofollow(&tmp_path) {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Ok(None);
+                }
+            };
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match staged.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        total += n as u64;
+                    }
+                    Err(_) => {
+                        drop(staged);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Ok(None);
+                    }
+                }
+            }
+            drop(staged);
+            let digest = hasher.finalize();
+            let mut actual_sha = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut actual_sha, "{b:02x}");
+            }
+            if total != expected_size || actual_sha != expected_sha {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(None);
+            }
+            if fs::rename(&tmp_path, &dst_path).is_err() {
+                let _ = fs::remove_file(&dst_path);
+                if let Err(e) = fs::rename(&tmp_path, &dst_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            }
+            Ok(Some(PublishedHandle {
+                parent: self,
+                leaf: leaf.to_string(),
+            }))
+        }
+    }
 }
 
 /// Physical extent record returned by OS extent-mapping queries.
@@ -1424,8 +2029,14 @@ pub enum PhysicalExtent {
     /// physical disk offset and `len` is the uncompressed logical length; must be deduplicated by
     /// `(dev, phys)` identity rather than interval-merged with neighbors.
     Encoded { dev: u64, phys: u64, len: u64 },
-    /// Inode-private inline or delayed-allocation extent (never shared across inodes).
-    Private { len: u64 },
+    /// Inode-private inline or delayed-allocation extent keyed by `(dev, ino, logical)` so
+    /// hardlinks to the same inode are deduplicated while distinct inodes are never merged.
+    Private {
+        dev: u64,
+        ino: u64,
+        logical: u64,
+        len: u64,
+    },
 }
 
 /// Return physical extents when supported by the OS/filesystem (Linux `FIEMAP`, macOS

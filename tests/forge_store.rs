@@ -493,7 +493,8 @@ fn main() {
     let o1 = Command::new(wt1.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o1.stdout).trim(), "77");
 
-    // Second worktree must report an actual native cache hit.
+    // Second worktree must report BOTH a native C object hit AND a Rust crate hit for `cwrap`
+    // (confirming OUT_DIR-only static archive linking stays cached while external `-L` bypasses).
     let b2 = run_native(&wt2);
     let b2_all = format!(
         "{}\n{}",
@@ -504,6 +505,10 @@ fn main() {
     assert!(
         b2_all.contains("cow-wt: native hit helper.c"),
         "expected native hit in wt2:\n{b2_all}"
+    );
+    assert!(
+        b2_all.contains("cow-wt: hit cwrap"),
+        "expected Rust cache hit for OUT_DIR-linked cwrap in wt2:\n{b2_all}"
     );
     let o2 = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o2.stdout).trim(), "77");
@@ -552,15 +557,17 @@ fn main() {
         .current_dir(&wt2)
         .args(["cargo", "build"])
         .env("COW_WT_STORE_DIR", &store)
+        .env("COW_WT_VERBOSE", "1")
         .env("RUSTFLAGS", &shadow_flag)
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .unwrap();
+    let s1_a_err = String::from_utf8_lossy(&s1_a.stderr);
+    assert!(s1_a.status.success(), "shadow build 301 failed: {s1_a_err}");
     assert!(
-        s1_a.status.success(),
-        "shadow build 301 failed: {}",
-        String::from_utf8_lossy(&s1_a.stderr)
+        s1_a_err.contains("skip cwrap: unhashable external native link inputs"),
+        "expected external -L search dir to bypass caching cleanly:\n{s1_a_err}"
     );
     let so_a = Command::new(wt2.join("target/debug/cwrap")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&so_a.stdout).trim(), "301");

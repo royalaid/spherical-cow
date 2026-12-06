@@ -325,7 +325,7 @@ impl BuildStore {
         let dst = self.blob_path(&sha)?;
         if let Ok(meta) = fs::symlink_metadata(&dst) {
             if meta.is_file() && !meta.file_type().is_symlink() && meta.len() == size {
-                platform::touch_mtime_now(&dst);
+                platform::touch_mtime_under_root(&self.root, &dst);
                 return Ok((sha, size));
             }
         }
@@ -348,16 +348,15 @@ impl BuildStore {
         if fs::rename(&tmp, &dst).is_err() {
             let _ = fs::remove_file(&tmp);
         } else {
-            platform::touch_mtime_now(&dst);
+            platform::touch_mtime_under_root(&self.root, &dst);
         }
         Ok((sha, size))
     }
 
-    /// CoW-clone a blob into a private staged temp file next to `dst` (strictly beneath
-    /// `out_root`, rejecting any symlink component along `out_root..dst`), verify exact size +
-    /// SHA-256 on the staged bytes (preventing TOCTOU between verification and clone), and then
-    /// atomically rename into `dst`. Returns `Ok(true)` on verified restore, `Ok(false)` on
-    /// miss/corruption (never exposes unverified bytes at `dst`).
+    /// Stage a CoW-cloned copy of a store blob relative to an open validated parent directory
+    /// handle beneath `out_root` (`SafeParentDir`), verify exact size + SHA-256 on the staged open
+    /// handle, and atomically publish into `dst` via `renameat`. Returns `Ok(Some(PublishedHandle))`
+    /// on verified restore (for TOCTOU-free rollback cleanup), `Ok(None)` on miss/corruption.
     pub fn restore_blob_to_file(
         &self,
         sha: &str,
@@ -365,69 +364,51 @@ impl BuildStore {
         out_root: &Path,
         dst: &Path,
         executable: bool,
-    ) -> io::Result<bool> {
-        platform::ensure_safe_parent_under_root(out_root, dst)?;
+    ) -> io::Result<Option<platform::PublishedHandle>> {
+        let (out_parent, leaf) = platform::SafeParentDir::open_or_create(out_root, dst)?;
         let Ok(blob) = self.blob_path(sha) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let Ok(blob_meta) = fs::symlink_metadata(&blob) else {
-            return Ok(false);
+        let Ok((blob_parent, blob_leaf)) = platform::SafeParentDir::open_existing(&self.root, &blob)
+        else {
+            return Ok(None);
         };
-        if blob_meta.file_type().is_symlink() || !blob_meta.is_file() {
+        let Ok(blob_file) = blob_parent.open_leaf_readonly(&blob_leaf) else {
             if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
-                let _ = self.quarantine_path(&blob);
+                if fs::symlink_metadata(&blob).is_ok() {
+                    let _ = self.quarantine_path(&blob);
+                }
             }
-            return Ok(false);
-        }
-
-        let tmp = dst.with_file_name(format!(
-            ".cow-restore-{}-{}",
-            std::process::id(),
-            &uuid::Uuid::new_v4().simple().to_string()[..10]
-        ));
-        if platform::cow_clone_file(&blob, &tmp).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Ok(false);
-        }
-
-        // Verify the staged copy itself so concurrent mutation of the store blob cannot slip
-        // past verification.
-        let verified = match sha256_file_nofollow(&tmp) {
-            Ok((actual_sha, actual_size)) => actual_sha == sha && actual_size == expected_size,
-            Err(_) => false,
+            return Ok(None);
         };
-        if !verified {
-            let _ = fs::remove_file(&tmp);
-            if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
-                let _ = self.quarantine_path(&blob);
-            }
-            return Ok(false);
-        }
-        platform::touch_mtime_now(&blob);
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-        }
-        #[cfg(not(unix))]
-        let _ = executable;
-
-        if fs::rename(&tmp, dst).is_err() {
-            // Windows rename fails if dst exists; remove and retry.
-            let _ = fs::remove_file(dst);
-            if fs::rename(&tmp, dst).is_err() {
-                let _ = fs::remove_file(&tmp);
-                return Ok(false);
+        match out_parent.clone_verify_and_publish(
+            &blob,
+            blob_file,
+            &leaf,
+            sha,
+            expected_size,
+            executable,
+        ) {
+            Ok(Some(handle)) => {
+                let _ = blob_parent.touch_leaf_mtime(&blob_leaf);
+                Ok(Some(handle))
             }
+            Ok(None) => {
+                if env::var("COW_WT_STORE_VERIFY").as_deref() == Ok("1") {
+                    let _ = self.quarantine_path(&blob);
+                }
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
-        Ok(true)
     }
 
     pub fn read_blob_verified(&self, sha: &str, expected_size: u64) -> Option<Vec<u8>> {
         let blob = self.blob_path(sha).ok()?;
-        let mut f = platform::open_file_nofollow(&blob).ok()?;
+        let (blob_parent, blob_leaf) =
+            platform::SafeParentDir::open_existing(&self.root, &blob).ok()?;
+        let mut f = blob_parent.open_leaf_readonly(&blob_leaf).ok()?;
         let mut buf = Vec::new();
         f.read_to_end(&mut buf).ok()?;
         if buf.len() as u64 != expected_size || sha256_bytes(&buf) != sha {
@@ -436,7 +417,7 @@ impl BuildStore {
             }
             return None;
         }
-        platform::touch_mtime_now(&blob);
+        let _ = blob_parent.touch_leaf_mtime(&blob_leaf);
         Some(buf)
     }
 
@@ -470,14 +451,15 @@ impl BuildStore {
         input_hash: &str,
     ) -> Option<RustUnitManifest> {
         let path = self.unit_manifest_path(base_key, input_hash).ok()?;
-        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let (parent, leaf) = platform::SafeParentDir::open_existing(&self.root, &path).ok()?;
+        let mut f = parent.open_leaf_readonly(&leaf).ok()?;
         let mut s = String::new();
         f.read_to_string(&mut s).ok()?;
         let m: RustUnitManifest = serde_json::from_str(&s).ok()?;
         if m.version != 1 || m.base_key != base_key || m.input_hash != input_hash {
             return None;
         }
-        platform::touch_mtime_now(&path);
+        let _ = parent.touch_leaf_mtime(&leaf);
         Some(m)
     }
 
@@ -489,14 +471,15 @@ impl BuildStore {
 
     pub fn load_native_manifest(&self, key: &str) -> Option<NativeObjManifest> {
         let path = self.native_manifest_path(key).ok()?;
-        let mut f = platform::open_file_nofollow(&path).ok()?;
+        let (parent, leaf) = platform::SafeParentDir::open_existing(&self.root, &path).ok()?;
+        let mut f = parent.open_leaf_readonly(&leaf).ok()?;
         let mut s = String::new();
         f.read_to_string(&mut s).ok()?;
         let m: NativeObjManifest = serde_json::from_str(&s).ok()?;
         if m.version != 1 || m.key != key || !is_valid_sha256_hex(&m.blob_sha256) {
             return None;
         }
-        platform::touch_mtime_now(&path);
+        let _ = parent.touch_leaf_mtime(&leaf);
         Some(m)
     }
 
@@ -586,6 +569,8 @@ impl BuildStore {
     }
 
     /// Verify that store root and top-level subdirectories are real directories (not symlinks).
+    /// Propagates unexpected metadata errors (e.g. `PermissionDenied`) rather than treating them
+    /// as absent directories.
     fn check_root_dirs_not_symlinks(&self) -> io::Result<()> {
         for d in [
             self.root.clone(),
@@ -594,13 +579,20 @@ impl BuildStore {
             self.native_dir(),
             self.quarantine_dir(),
         ] {
-            if let Ok(meta) = fs::symlink_metadata(&d) {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("refusing symlink or non-directory store path: {}", d.display()),
-                    ));
+            match fs::symlink_metadata(&d) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing symlink or non-directory store path: {}",
+                                d.display()
+                            ),
+                        ));
+                    }
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -799,20 +791,25 @@ impl BuildStore {
         dry_run: bool,
     ) -> io::Result<GcReport> {
         self.check_root_dirs_not_symlinks()?;
-        // If the store root does not exist, return immediately so we never scan without a lock
-        // while a concurrent first publisher creates the store.
-        if fs::symlink_metadata(&self.root).is_err() {
-            return Ok(GcReport {
-                root: self.root.to_string_lossy().into_owned(),
-                dry_run,
-                max_age_days,
-                max_size_bytes,
-                manifests_removed: 0,
-                blobs_removed: 0,
-                quarantine_removed: 0,
-                bytes_freed: 0,
-                bytes_remaining: 0,
-            });
+        // If the store root is absent (`NotFound`), return immediately so we never scan without a
+        // lock while a concurrent first publisher creates the store. Propagate any other error
+        // (such as `PermissionDenied`).
+        match fs::symlink_metadata(&self.root) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(GcReport {
+                    root: self.root.to_string_lossy().into_owned(),
+                    dry_run,
+                    max_age_days,
+                    max_size_bytes,
+                    manifests_removed: 0,
+                    blobs_removed: 0,
+                    quarantine_removed: 0,
+                    bytes_freed: 0,
+                    bytes_remaining: 0,
+                });
+            }
+            Err(e) => return Err(e),
         }
         let _guard = if !dry_run {
             Some(self.lock_exclusive()?)
@@ -988,13 +985,19 @@ impl BuildStore {
 
         // Enforce optional max_size_bytes: account for failed temp files, quarantine items,
         // manifests, referenced blobs, and retained `.deps.json` indexes. Only evict quarantine
-        // and LRU manifests when total retained bytes exceed `limit`.
+        // and LRU manifests when total retained bytes exceed `limit`. When the last manifest for
+        // a `base_key` is evicted, remove its `.deps.json` immediately and only decrement
+        // `active_bytes` for index files whose deletion actually succeeded.
+        let mut deps_already_deleted: HashSet<PathBuf> = HashSet::new();
         if let Some(limit) = max_size_bytes {
             let mut blob_refcount: HashMap<String, (usize, u64)> = HashMap::new();
             let mut base_refcount: HashMap<String, usize> = HashMap::new();
-            let mut deps_size_by_base: HashMap<String, u64> = HashMap::new();
-            for (_, base, sz) in &deps_indexes {
-                *deps_size_by_base.entry(base.clone()).or_insert(0) += *sz;
+            let mut deps_by_base: HashMap<String, Vec<(PathBuf, u64)>> = HashMap::new();
+            for (dp, base, sz) in &deps_indexes {
+                deps_by_base
+                    .entry(base.clone())
+                    .or_default()
+                    .push((dp.clone(), *sz));
             }
 
             let mut active_bytes = failed_temp_bytes;
@@ -1006,7 +1009,11 @@ impl BuildStore {
                 if let Some(bk) = &e.base_key {
                     let bc = base_refcount.entry(bk.clone()).or_insert(0);
                     if *bc == 0 {
-                        active_bytes += deps_size_by_base.get(bk).copied().unwrap_or(0);
+                        if let Some(list) = deps_by_base.get(bk) {
+                            for (_, dsz) in list {
+                                active_bytes += *dsz;
+                            }
+                        }
                     }
                     *bc += 1;
                 }
@@ -1057,8 +1064,15 @@ impl BuildStore {
                                 if let Some(bc) = base_refcount.get_mut(bk) {
                                     *bc = bc.saturating_sub(1);
                                     if *bc == 0 {
-                                        let dsz = deps_size_by_base.get(bk).copied().unwrap_or(0);
-                                        active_bytes = active_bytes.saturating_sub(dsz);
+                                        if let Some(list) = deps_by_base.get(bk) {
+                                            for (dp, dsz) in list {
+                                                if dry_run || fs::remove_file(dp).is_ok() {
+                                                    deps_already_deleted.insert(dp.clone());
+                                                    bytes_freed += *dsz;
+                                                    active_bytes = active_bytes.saturating_sub(*dsz);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1096,6 +1110,9 @@ impl BuildStore {
         // Sweep orphan `.deps.json` indexes and include retained indexes + failed temps in bytes_remaining.
         let mut bytes_remaining = failed_temp_bytes + quarantine_kept_bytes;
         for (dp, base, sz) in deps_indexes {
+            if deps_already_deleted.contains(&dp) {
+                continue;
+            }
             if !referenced_bases.contains(&base) {
                 if dry_run || fs::remove_file(&dp).is_ok() {
                     bytes_freed += sz;
