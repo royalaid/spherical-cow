@@ -1315,19 +1315,29 @@ pub fn remove_subvol_or_tree(path: &Path) {
     }
 }
 
-pub fn discard_atomic(path: &Path) {
+/// Atomically rename `path` to a sibling `.trash-<uuid>` name without recursively deleting it yet.
+/// Returns `Some(trashed_path)` when renamed, or `None` if `path` does not exist or rename failed.
+pub fn rename_to_trash(path: &Path) -> Option<PathBuf> {
     if !path.exists() {
-        return;
+        return None;
     }
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        remove_subvol_or_tree(path);
-        return;
-    };
+    let name = path.file_name().and_then(|n| n.to_str())?;
     let trashed = path.with_file_name(format!(
         "{name}.trash-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     if fs::rename(path, &trashed).is_ok() {
+        Some(trashed)
+    } else {
+        None
+    }
+}
+
+pub fn discard_atomic(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if let Some(trashed) = rename_to_trash(path) {
         remove_subvol_or_tree(&trashed);
     } else {
         remove_subvol_or_tree(path);
