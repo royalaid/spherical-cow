@@ -57,7 +57,7 @@ enum Commands {
         /// Suppress Git progress output
         #[arg(short, long)]
         quiet: bool,
-        /// Also CoW-clone ignored build cache dirs (node_modules, target, etc.) via reflink-copy
+        /// Also CoW-clone ignored build cache dirs (node_modules, .next, etc.; not Cargo's target) via reflink-copy
         #[arg(long)]
         copy_ignored: bool,
         /// Override ignored cache dir names for --copy-ignored
@@ -108,7 +108,7 @@ enum Commands {
         #[arg(long = "fp")]
         fp: String,
     },
-    /// CoW-clone ignored build caches (node_modules, target, .next, etc.) via reflink-copy
+    /// CoW-clone ignored build caches (node_modules, .next, .turbo, etc.; not Cargo's target) via reflink-copy
     CopyIgnored {
         src: PathBuf,
         dst: PathBuf,

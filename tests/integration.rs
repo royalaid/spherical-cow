@@ -448,3 +448,47 @@ fn cow_exact_hit_delta_hit_t3_layout_and_copy_ignored() {
 
     cleanup_cache(&cache);
 }
+
+/// Cargo trusts modification times for local crates, so a copied `target` can run a binary built
+/// from another checkout's sources and report it as fresh.
+#[test]
+fn copy_ignored_does_not_hand_cargo_a_stale_binary() {
+    let td = tempfile::tempdir().unwrap();
+    let cargo_build = |dir: &Path| {
+        let out = Command::new(env!("CARGO"))
+            .args(["build", "--offline"])
+            .current_dir(dir)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let write_crate = |dir: &Path, word: &str| {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/main.rs"), format!("fn main() {{ println!(\"{word}\"); }}\n")).unwrap();
+    };
+    let src = td.path().join("src-checkout");
+    let dst = td.path().join("new-worktree");
+    // The new worktree's sources are older than the build, as they are when they come from a seed.
+    write_crate(&dst, "SOURCE-B");
+    write_crate(&src, "SOURCE-A");
+    fs::create_dir_all(src.join("node_modules")).unwrap();
+    fs::write(src.join("node_modules/pkg.js"), "x").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    cargo_build(&src);
+
+    let copy = Command::new(bin()).arg("copy-ignored").arg(&src).arg(&dst).output().unwrap();
+    assert!(copy.status.success(), "{}", String::from_utf8_lossy(&copy.stderr));
+    assert!(dst.join("node_modules/pkg.js").is_file());
+
+    cargo_build(&dst);
+    let exe = dst.join("target/debug").join(format!("demo{}", std::env::consts::EXE_SUFFIX));
+    let out = Command::new(exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "SOURCE-B");
+}

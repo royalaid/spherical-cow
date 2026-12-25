@@ -58,7 +58,8 @@ cow-wt warm /path/to/repo1 /path/to/repo2
 # Create a linked worktree (falls back to stock git if ineligible)
 cow-wt add /path/to/repo /path/to/new-worktree --branch feat/example --ref origin/main
 
-# CoW-clone ignored build caches (node_modules, target, .next, .turbo, etc.)
+# CoW-clone ignored build caches (node_modules, .next, .turbo, etc.)
+# Cargo's target is not copied: Cargo can mistake another checkout's binary for an up-to-date one
 # Uses single-syscall APFS clonefile(2) on macOS directories and parallel reflink-copy elsewhere
 cow-wt copy-ignored /path/to/main-checkout /path/to/new-worktree
 
