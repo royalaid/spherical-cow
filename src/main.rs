@@ -2,6 +2,8 @@ mod build_store;
 mod engine;
 mod fs_ops;
 mod index;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod io_limit;
 mod native_cache;
 mod platform;
 mod rustc_wrap;
@@ -125,6 +127,17 @@ enum Commands {
         /// Report what would be deduplicated without calling FIDEDUPERANGE
         #[arg(long)]
         dry_run: bool,
+        /// Disk throughput cap across all threads; every file counts as at least 64 KiB (0: no cap)
+        #[arg(long, default_value_t = 50)]
+        max_mib_per_sec: u64,
+        /// Pause while all tasks were stalled on disk for this % of the last 10 s (0: never)
+        #[arg(long, default_value_t = 10.0)]
+        max_pressure: f64,
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+        /// Stop cleanly after this many minutes; a later run skips what is already shared
+        #[arg(long)]
+        time_limit_mins: Option<u64>,
     },
     /// Run stock Cargo with cow-wt's CoW-backed RUSTC_WRAPPER build store and C/C++ object cache
     Cargo {
@@ -325,7 +338,23 @@ fn main() -> ExitCode {
             roots,
             min_size,
             dry_run,
-        } => fs_ops::dedupe_trees(&roots, min_size, dry_run)
+            max_mib_per_sec,
+            max_pressure,
+            threads,
+            time_limit_mins,
+        } => fs_ops::dedupe_trees(
+            &roots,
+            &fs_ops::DedupeOptions {
+                min_size,
+                dry_run,
+                threads,
+                limits: io_limit::IoLimits {
+                    max_mib_per_sec,
+                    max_pressure,
+                    time_limit: time_limit_mins.map(|m| std::time::Duration::from_secs(m * 60)),
+                },
+            },
+        )
             .map(|r| println!("{}", serde_json::to_string_pretty(&r).unwrap()))
             .map_err(|e| e.to_string()),
         Commands::Cargo { args } => match rustc_wrap::run_cargo_subcommand(&args) {
