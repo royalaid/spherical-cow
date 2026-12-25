@@ -1,6 +1,6 @@
 # Spherical Cow (`cow-wt`)
 
-Cross-platform copy-on-write Git worktree manager and CoW-backed Cargo build store for Linux Btrfs, macOS APFS, and Windows ReFS.
+Cross-platform copy-on-write Git worktree manager for any repository, on Linux Btrfs, macOS APFS, and Windows ReFS. The Cargo and C/C++ build store is optional and frozen: fix bugs there, add no features.
 
 ## Development & Verification
 
