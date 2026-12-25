@@ -11,9 +11,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Cargo's `target` is left out on purpose. Cargo decides whether a local crate is fresh from
+// file modification times, so a copied `target` can pass off a binary built from another
+// checkout's sources as up to date. Callers can still name it explicitly.
 pub const DEFAULT_CACHE_DIRS: &[&str] = &[
     "node_modules",
-    "target",
     ".next",
     ".turbo",
     ".nuxt",
@@ -80,7 +82,7 @@ fn clone_tree_reflink(
     Ok(())
 }
 
-/// CoW-clone ignored build cache directories (e.g. `node_modules`, `target`) from `src` to `dst`
+/// CoW-clone ignored build cache directories (e.g. `node_modules`, `.turbo`) from `src` to `dst`
 /// using `reflink-copy` (works on Btrfs, XFS, APFS, ReFS with automatic fallback).
 pub fn copy_ignored_caches(
     src: &Path,

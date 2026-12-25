@@ -58,7 +58,8 @@ cow-wt warm /path/to/repo1 /path/to/repo2
 # Create a linked worktree (falls back to stock git if ineligible)
 cow-wt add /path/to/repo /path/to/new-worktree --branch feat/example --ref origin/main
 
-# CoW-clone ignored build caches (node_modules, target, .next, .turbo, etc.)
+# CoW-clone ignored build caches (node_modules, .next, .turbo, etc.)
+# Cargo's target is not copied: Cargo can mistake another checkout's binary for an up-to-date one
 # Uses single-syscall APFS clonefile(2) on macOS directories and parallel reflink-copy elsewhere
 cow-wt copy-ignored /path/to/main-checkout /path/to/new-worktree
 
@@ -101,7 +102,7 @@ Because this is a one-off tool tailored to one environment, here are the places 
 
 1. **Default cache placement** (`src/platform.rs`, `cache_root_for_target`): on macOS and Windows, `cow-wt` checks `~/.t3/worktrees` (following symlinks) when choosing a default volume-local `.cow-wt-cache`. If you store worktrees elsewhere, adjust that default or set `GIT_COW_CACHE_DIR`.
 2. **Hook router exclusions** (`src/engine.rs`, `has_real_index_hook`): includes a helper for `workspace-hooks` shims that wrap an optional `previous` hooks directory. Replace or remove it to match your own Git hooks setup, or set `GIT_COW_IGNORE_INDEX_HOOK=1`.
-3. **Ignored cache directory list** (`src/fs_ops.rs`, `DEFAULT_CACHE_DIRS`): defaults to common JS/Rust/Python/Gradle cache directories for `cow-wt copy-ignored`.
+3. **Ignored cache directory list** (`src/fs_ops.rs`, `DEFAULT_CACHE_DIRS`): defaults to common JS/Python/Gradle cache directories for `cow-wt copy-ignored`.
 4. **T3 Code layout conventions** (`src/engine.rs`, `t3_create` / `t3_remove`): tailored to T3 Code's `T3_WORKTREE_*` contract. Swap or add subcommands if you integrate with another agent harness or worktree manager.
 
 ## Optional: Cargo and C/C++ build store (frozen)
