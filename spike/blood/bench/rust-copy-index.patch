@@ -1,0 +1,13 @@
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -1577,7 +1577,9 @@
+                 .ok_or_else(|| io::Error::other("missing worktree gitdir"))?;
+             let new_dev = platform::stat_dev(&actual_target)?;
+             let target_index = wt_gitdir.join("index");
+-            if !index::patch_index_dev_to_file(&base.path.join("index"), &target_index, new_dev)? {
++            let _ = new_dev;
++            fs::copy(base.path.join("index"), &target_index)?;
++            if false {
+                 platform::discard_atomic(&base.path);
+                 return Err(io::Error::other("cached index failed gix-index patch"));
+             }

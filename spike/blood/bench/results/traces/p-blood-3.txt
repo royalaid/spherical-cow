@@ -1,0 +1,35 @@
+== ctor pid 1293092
+   0.525 +  0.160 spawn 1293103 rev-parse --path-format=absolute --git-common-dir
+   0.711 +  0.001 waitpid 0
+   3.790 +  0.002 waitpid 0
+   4.184 +  0.005 waitpid 1293103
+   4.271 +  0.172 spawn 1293115 config --null --get-regexp
+   4.458 +  0.001 waitpid 0
+   6.474 +  0.002 waitpid 0
+   6.725 +  0.005 waitpid 1293115
+   6.826 +  0.168 spawn 1293122 var GIT_ATTR_SYSTEM 
+   7.009 +  0.001 waitpid 0
+   8.294 +  0.002 waitpid 0
+   8.536 +  0.001 waitpid 0
+   8.552 +  0.014 waitpid 1293122
+   8.647 +  0.736 spawn 1293126 show-ref --verify --quiet
+   9.404 +  0.002 waitpid 0
+  10.724 +  0.005 waitpid 1293126
+  10.816 +  0.162 spawn 1293130 worktree add --no-checkout
+  10.993 +  0.001 waitpid 0
+  21.067 +  0.002 waitpid 0
+  24.688 +  0.002 waitpid 0
+  24.710 +  0.013 waitpid 1293130
+  24.774 + 21.053 SNAPSHOT rc=0
+  46.023 +  0.019 write 76
+  46.086 +  0.089 unlink /home/royal/.cache/cow-blood-spike/wt/pb-3/.git
+  46.179 +  0.051 rmdir
+  46.234 +  0.081 rename -> /home/royal/.cache/cow-blood-spike/wt/pb-3
+  47.422 +  0.102 write 668560
+  47.627 +  0.158 spawn 1293270 hook run --ignore-missing
+  47.793 +  0.002 waitpid 0
+  48.572 +  0.002 waitpid 0
+  48.768 +  0.001 waitpid 0
+  49.030 +  0.001 waitpid 0
+  49.497 +  0.005 waitpid 1293270
+  49.586 exit

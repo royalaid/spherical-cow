@@ -1,0 +1,100 @@
+== ctor pid 1294468
+   0.518 +  0.132 spawn 1294491 rev-parse --path-format=absolute --git-common-dir
+   2.958 +  0.014 waitpid 1294491
+   3.152 +  0.152 spawn 1294509 config --null --get-regexp
+   4.809 +  0.012 waitpid 1294509
+   4.969 +  0.151 spawn 1294519 var GIT_ATTR_SYSTEM 
+   6.926 +  0.005 waitpid 1294519
+   7.193 +  0.133 spawn 1294529 show-ref --verify --quiet
+   8.505 +  0.004 waitpid 1294529
+   8.627 +  0.138 spawn 1294536 worktree add --no-checkout
+  24.014 +  0.005 waitpid 1294536
+  24.082 +  8.653 SNAPSHOT rc=0
+  32.881 +  0.019 write 76
+  32.906 +  0.092 unlink /home/royal/.cache/cow-blood-spike/wt/pr-6/.git
+  33.001 +  0.049 rmdir
+  33.054 +  0.070 rename -> /home/royal/.cache/cow-blood-spike/wt/pr-6
+  34.918 +  0.025 write 8170
+  34.975 +  0.013 write 8190
+  35.004 +  0.016 write 8138
+  35.037 +  0.012 write 8190
+  35.074 +  0.010 write 8162
+  35.106 +  0.012 write 8190
+  35.142 +  0.013 write 8146
+  35.179 +  0.012 write 8184
+  35.218 +  0.012 write 8160
+  35.254 +  0.011 write 8168
+  35.292 +  0.011 write 8178
+  35.329 +  0.012 write 8192
+  35.368 +  0.012 write 8110
+  35.400 +  0.012 write 8190
+  35.433 +  0.011 write 8192
+  35.469 +  0.012 write 8154
+  35.505 +  0.012 write 8192
+  35.543 +  0.015 write 8190
+  35.582 +  0.013 write 8192
+  35.619 +  0.014 write 8146
+  35.663 +  0.013 write 8168
+  35.702 +  0.013 write 8190
+  35.745 +  0.013 write 8178
+  35.785 +  0.012 write 8190
+  35.822 +  0.012 write 8192
+  35.860 +  0.012 write 8192
+  35.899 +  0.012 write 8192
+  35.936 +  0.012 write 8192
+  35.973 +  0.011 write 8192
+  36.009 +  0.010 write 8192
+  36.041 +  0.011 write 8192
+  36.076 +  0.012 write 8186
+  36.239 +  0.023 write 8190
+  36.290 +  0.015 write 8192
+  36.329 +  0.012 write 8180
+  36.366 +  0.012 write 8182
+  36.402 +  0.013 write 8190
+  36.438 +  0.012 write 8178
+  36.472 +  0.015 write 8190
+  36.509 +  0.012 write 8170
+  36.543 +  0.012 write 8168
+  36.580 +  0.013 write 8192
+  36.610 +  0.010 write 8168
+  36.639 +  0.011 write 8104
+  36.670 +  0.009 write 8190
+  36.700 +  0.010 write 8192
+  36.733 +  0.012 write 8170
+  36.767 +  0.014 write 8186
+  36.795 +  0.009 write 8134
+  36.823 +  0.009 write 8178
+  36.856 +  0.014 write 8192
+  36.893 +  0.011 write 8192
+  36.934 +  0.009 write 8192
+  36.959 +  0.009 write 8192
+  36.984 +  0.009 write 8192
+  37.009 +  0.011 write 8166
+  37.044 +  0.009 write 8176
+  37.069 +  0.011 write 8176
+  37.105 +  0.010 write 8192
+  37.136 +  0.012 write 8190
+  37.171 +  0.012 write 8170
+  37.205 +  0.009 write 8176
+  37.230 +  0.009 write 8136
+  37.256 +  0.012 write 8190
+  37.282 +  0.010 write 8192
+  37.307 +  0.009 write 8188
+  37.340 +  0.012 write 8192
+  37.374 +  0.011 write 8192
+  37.409 +  0.013 write 8176
+  37.451 +  0.012 write 8192
+  37.482 +  0.009 write 8184
+  37.509 +  0.009 write 8190
+  37.537 +  0.012 write 8190
+  37.567 +  0.010 write 8186
+  37.595 +  0.010 write 8190
+  37.623 +  0.010 write 8192
+  37.650 +  0.058 write 8192
+  37.732 +  0.011 write 6984
+  37.746 +  0.041 rename -> /home/royal/.cache/cow-blood-spike/repos/harbor/.git/worktrees/pr-6/index
+  38.007 +  0.181 spawn 1294687 hook run --ignore-missing
+  38.201 +  1.195 waitpid 1294687
+  39.425 +  0.029 write 246
+  39.456 +  0.003 write 1
+  39.479 exit

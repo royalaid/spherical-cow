@@ -1,0 +1,47 @@
+namespace cowblood
+
+// Git index v2: https://git-scm.com/docs/gitformat-index
+// Entry: ctime(8) mtime(8) dev(4) ino(4) mode(4) uid(4) gid(4) size(4) oid(20) flags(2) path NUL-padded to 8.
+
+priv const GITLINK: u32 = 0o160000
+
+/// Sets `st_dev` on every entry in place and re-hashes. A snapshot keeps inode, ctime and mtime,
+/// so nothing needs an lstat. Refuses any index whose flags or extensions make that unsafe.
+priv fn patch_dev(mut data: std.bytes.Bytes, dev: u32) fails { Problem } {
+    let len = data.len()
+    if len < 32 || std.bytes.load_u32_be(data, 0) != 0x44495243 || std.bytes.load_u32_be(data, 4) != 2 {
+        fail Problem { why: "expected a v2 Git index" }
+    }
+    let end = len - 20
+    let count = std.bytes.load_u32_be(data, 8)
+    let at: u64 = 12
+    for _ in 0..count {
+        if at + 62 >= end { fail Problem { why: "truncated index entry" } }
+        let flags = std.bytes.load_u16_be(data, at + 60)
+        // assume-valid, extended (skip-worktree, intent-to-add) and merge stages
+        if (flags & 0xf000) != 0 { fail Problem { why: "index entry has unsafe flags" } }
+        let name = at + 62
+        let named = (flags & 0xfff).to_u64()
+        let stop = if named < 0xfff { name + named } else { std.bytes.find_byte(data, name, end, 0) }
+        if stop >= end || data.byte(stop) != 0 { fail Problem { why: "bad index path length" } }
+        if std.bytes.load_u32_be(data, at + 24) != GITLINK { data.put_u32_be(at + 16, dev) }
+        at += ((stop - at) / 8 + 1) * 8
+    }
+    // Only the cache-tree extension is safe to carry over; it names trees, not files on disk.
+    while at < end {
+        if at + 8 > end || std.bytes.load_u32_be(data, at) != 0x54524545 {
+            fail Problem { why: "unsupported index extension" }
+        }
+        at += 8 + std.bytes.load_u32_be(data, at + 4).to_u64()
+    }
+    if at != end { fail Problem { why: "index does not end at its checksum" } }
+    let sum = std.crypto.sha1(data.view_range(0, end))
+    data.copy_from_slice(end, sum, 0, 20)
+}
+
+priv fn patch_index_file(from: str, to: str, dev: u64) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(from, mut data)?
+    patch_dev(mut data, (dev & 0xffffffff).to_u32())?
+    std.sys.Fs.write_atomic(to, data)?
+}

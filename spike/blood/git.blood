@@ -1,0 +1,53 @@
+namespace cowblood
+
+@derive(std.Show)
+priv struct Problem { why: str }
+
+priv fn git(cwd: str, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    cmd
+}
+
+priv fn ok(status: std.sys.Exit) -> bool {
+    match status { .Code { code } => code == 0, _ => false }
+}
+
+priv fn output(cmd: std.sys.Command) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let out = std.sys.run_bytes(cmd, 256 * 1024 * 1024)?
+    if out.truncated { fail Problem { why: "Git output exceeded 256 MiB" } }
+    out
+}
+
+priv fn checked(cmd: std.sys.Command) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let out = output(cmd)?
+    if !ok(out.status) {
+        fail Problem { why: "git ${cmd.args[0]} failed: ${std.sys.decode_utf8_lossy(out.stderr).trim()}" }
+    }
+    out
+}
+
+priv fn text(bytes: [u8]) -> str fails { Problem } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Problem { why: "non-UTF-8 Git output" } }
+}
+
+/// Runs with the caller's terminal, for the stock fallback and hooks.
+priv fn passthrough(cmd: std.sys.Command) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, .{
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    ok(child.wait()?)
+}
+
+/// The current environment with the index redirected.
+priv fn with_index(mut cmd: std.sys.Command, index: str) needs { std.sys.Env } {
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(e.key)
+        if key != "GIT_INDEX_FILE" { env.push("$key=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    cmd.env = .Some(move env)
+}

@@ -1,0 +1,100 @@
+== ctor pid 783439
+   0.337 +  0.100 spawn 783440 rev-parse --path-format=absolute --git-common-dir
+   1.675 +  0.007 waitpid 783440
+   1.783 +  0.094 spawn 783442 config --null --get-regexp
+   2.692 +  0.003 waitpid 783442
+   2.774 +  0.085 spawn 783444 var GIT_ATTR_SYSTEM 
+   3.591 +  0.003 waitpid 783444
+   3.799 +  0.098 spawn 783446 show-ref --verify --quiet
+   4.814 +  0.003 waitpid 783446
+   4.940 +  0.115 spawn 783447 worktree add --no-checkout
+   8.809 +  0.009 waitpid 783447
+   8.859 +  6.309 SNAPSHOT rc=0
+  15.268 +  0.013 write 82
+  15.286 +  0.066 unlink /home/royal/.cache/cow-blood-spike/wt/t-harbor-6/.git
+  15.354 +  0.038 rmdir
+  15.395 +  0.049 rename -> /home/royal/.cache/cow-blood-spike/wt/t-harbor-6
+  16.423 +  0.010 write 8170
+  16.452 +  0.012 write 8190
+  16.478 +  0.008 write 8138
+  16.502 +  0.008 write 8190
+  16.526 +  0.008 write 8162
+  16.549 +  0.008 write 8190
+  16.572 +  0.008 write 8146
+  16.595 +  0.008 write 8184
+  16.625 +  0.008 write 8160
+  16.648 +  0.008 write 8168
+  16.672 +  0.008 write 8178
+  16.697 +  0.008 write 8192
+  16.721 +  0.008 write 8110
+  16.742 +  0.008 write 8190
+  16.763 +  0.008 write 8192
+  16.786 +  0.008 write 8154
+  16.809 +  0.008 write 8192
+  16.833 +  0.010 write 8190
+  16.859 +  0.008 write 8192
+  16.881 +  0.008 write 8146
+  16.904 +  0.008 write 8168
+  16.927 +  0.008 write 8190
+  16.956 +  0.009 write 8178
+  16.987 +  0.009 write 8190
+  17.011 +  0.008 write 8192
+  17.035 +  0.008 write 8192
+  17.059 +  0.008 write 8192
+  17.081 +  0.008 write 8192
+  17.105 +  0.008 write 8192
+  17.128 +  0.008 write 8192
+  17.155 +  0.008 write 8192
+  17.178 +  0.008 write 8186
+  17.205 +  0.013 write 8190
+  17.241 +  0.010 write 8192
+  17.274 +  0.009 write 8180
+  17.306 +  0.010 write 8182
+  17.338 +  0.010 write 8190
+  17.368 +  0.010 write 8178
+  17.400 +  0.011 write 8190
+  17.433 +  0.009 write 8170
+  17.463 +  0.011 write 8168
+  17.497 +  0.010 write 8192
+  17.529 +  0.010 write 8168
+  17.561 +  0.010 write 8104
+  17.588 +  0.009 write 8190
+  17.626 +  0.011 write 8192
+  17.655 +  0.008 write 8170
+  17.677 +  0.009 write 8186
+  17.707 +  0.013 write 8134
+  17.742 +  0.011 write 8178
+  17.769 +  0.010 write 8192
+  17.795 +  0.008 write 8192
+  17.819 +  0.008 write 8192
+  17.841 +  0.008 write 8192
+  17.863 +  0.008 write 8192
+  17.886 +  0.008 write 8166
+  17.909 +  0.008 write 8176
+  17.931 +  0.008 write 8176
+  17.954 +  0.008 write 8192
+  17.976 +  0.008 write 8190
+  17.999 +  0.008 write 8170
+  18.021 +  0.008 write 8176
+  18.044 +  0.008 write 8136
+  18.063 +  0.010 write 8190
+  18.087 +  0.008 write 8192
+  18.109 +  0.008 write 8188
+  18.132 +  0.008 write 8192
+  18.156 +  0.008 write 8192
+  18.180 +  0.008 write 8176
+  18.204 +  0.008 write 8192
+  18.228 +  0.008 write 8184
+  18.252 +  0.008 write 8190
+  18.276 +  0.008 write 8190
+  18.301 +  0.008 write 8186
+  18.326 +  0.008 write 8190
+  18.354 +  0.008 write 8192
+  18.378 +  0.008 write 8192
+  18.400 +  0.008 write 6984
+  18.410 +  0.024 rename -> /home/royal/.cache/cow-blood-spike/repos/harbor/.git/worktrees/t-harbor-6/index
+  18.560 +  0.111 spawn 783457 hook run --ignore-missing
+  18.679 +  0.994 waitpid 783457
+  19.687 +  0.004 write 252
+  19.692 +  0.002 write 1
+  19.706 exit

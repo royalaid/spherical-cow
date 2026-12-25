@@ -1,0 +1,13 @@
+Package {
+    name: "cowblood"
+    toolchain: "0.0.21"
+    version: "0.0.1"
+    entry: "cowblood.main"
+    ffi: Ffi {
+        symbols: [
+            "btrfs_util_subvolume_create", "btrfs_util_subvolume_snapshot",
+            "btrfs_util_subvolume_set_read_only", "ioctl",
+        ]
+        linux: Link { libs: ["btrfsutil"] }
+    }
+}

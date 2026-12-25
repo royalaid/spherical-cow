@@ -1,0 +1,49 @@
+namespace cowblood
+
+/// The Btrfs calls the standard library lacks, from libbtrfsutil and libc.
+/// The two trailing pointers of create/snapshot are always NULL here.
+priv shareable extern service Btrfs {
+    fn create(path: std.ffi.CStr, flags: i32, unused: u64, inherit: u64) -> i32 = "btrfs_util_subvolume_create";
+    fn snapshot(from: std.ffi.CStr, to: std.ffi.CStr, flags: i32, unused: u64, inherit: u64) -> i32
+        = "btrfs_util_subvolume_snapshot";
+    fn set_read_only(path: std.ffi.CStr, on: i32) -> i32 = "btrfs_util_subvolume_set_read_only";
+    fn ioctl(fd: i32, request: u64, @ptr mut arg: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
+}
+
+/// BTRFS_IOC_FS_INFO: _IOR(0x94, 31, 1024 bytes); the filesystem UUID is at 16..32.
+priv const FS_INFO: u64 = 0x8400941f
+
+priv fn btrfs_ok(op: str, path: str, code: i32) fails { Problem } {
+    if code != 0 { fail Problem { why: "btrfs $op failed for $path (libbtrfsutil code $code)" } }
+}
+
+priv fn c_path(path: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
+    std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail Problem { why: "path contains NUL" } }
+}
+
+priv fn create_subvolume(path: str) needs { Btrfs } fails { Problem } {
+    provide { std.mem.Arena } { btrfs_ok("create", path, Btrfs.create(c_path(path)?, 0, 0, 0))? }
+}
+
+priv fn snapshot(from: str, to: str) needs { Btrfs } fails { Problem } {
+    provide { std.mem.Arena } {
+        btrfs_ok("snapshot", to, Btrfs.snapshot(c_path(from)?, c_path(to)?, 0, 0, 0))?
+    }
+}
+
+priv fn set_read_only(path: str, on: bool) needs { Btrfs } fails { Problem } {
+    provide { std.mem.Arena } {
+        btrfs_ok("set_read_only", path, Btrfs.set_read_only(c_path(path)?, if on { 1 } else { 0 }))?
+    }
+}
+
+/// UUID of the Btrfs filesystem holding `dir`, or `.None` on any other filesystem.
+/// st_dev and statfs fsid differ between subvolumes, so neither can answer this.
+priv fn btrfs_uuid(dir: str) -> Option<str> needs { Btrfs, std.os.Libc } {
+    let opened = try std.os.open(dir, std.os.o_directory(), 0)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.os.close_quiet(move fd)
+    let info: [u8; 1024] = [0; 1024]
+    let _ = Btrfs.ioctl(fd.borrow().raw_fd(), FS_INFO, mut info) catch { std.os.Errno { .. } => return .None }
+    .Some(std.enc.hex_str(info[16..32]))
+}

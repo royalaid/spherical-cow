@@ -1,0 +1,129 @@
+namespace cowblood
+
+priv fn put_entry(mut b: std.bytes.Bytes, mode: u32, flags: u16, path: str) {
+    let start = b.len()
+    for _ in 0..4 { b.push_u32_be(7) }
+    b.push_u32_be(0xaaaa)
+    b.push_u32_be(42)
+    b.push_u32_be(mode)
+    for _ in 0..3 { b.push_u32_be(1) }
+    for _ in 0..20 { b.push_byte(9) }
+    b.push_u16_be(flags | std.num.min(path.len(), 0xfff).to_u16())
+    b.push_str(path)
+    let used = b.len() - start
+    for _ in 0..(8 - used % 8) { b.push_byte(0) }
+}
+
+priv fn index_of(flags: u16, extension: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("DIRC")
+    b.push_u32_be(2)
+    b.push_u32_be(3)
+    put_entry(mut b, 0o100644, flags, "a.txt")
+    put_entry(mut b, GITLINK, 0, "module")
+    put_entry(mut b, 0o120000, 0, "x".replace("x", "long/").replace("long/", "nested/deeper/link"))
+    if !extension.is_empty() {
+        b.push_str(extension)
+        b.push_u32_be(2)
+        b.push_str("ok")
+    }
+    let sum = std.crypto.sha1(b)
+    b.push_bytes(sum)
+    b
+}
+
+priv fn refused(move b: std.bytes.Bytes) -> bool {
+    try { patch_dev(mut b, 5)?; false } catch { Problem { .. } => true }
+}
+
+test "patch_dev changes only dev and the checksum" {
+    let before = index_of(0, "TREE")
+    let after = index_of(0, "TREE")
+    patch_dev(mut after, 0x1234)?
+    let end = before.len() - 20
+    // Entry 1 starts at 12 and entry 2 (the submodule) at 84.
+    assert std.bytes.load_u32_be(after, 12 + 16) == 0x1234
+    assert std.bytes.load_u32_be(after, 84 + 16) == 0xaaaa
+    let changed: u64 = 0
+    for i in 0..end { if before.byte(i) != after.byte(i) { changed += 1 } }
+    assert changed == 4
+    let sum = std.crypto.sha1(after.view_range(0, end))
+    for i in 0..20u64 { assert sum[i] == after.byte(end + i) }
+}
+
+test "patch_dev refuses unsafe indexes" {
+    assert refused(index_of(0x8000, ""))
+    assert refused(index_of(0x4000, ""))
+    assert refused(index_of(0x1000, ""))
+    assert refused(index_of(0, "link"))
+    assert refused(index_of(0, "FSMN"))
+    let short = index_of(0, "")
+    short.truncate(90)
+    assert refused(move short)
+    assert refused(std.bytes.Bytes.new())
+}
+
+test "tree ids and config booleans" {
+    assert is_hex40("0123456789abcdef0123456789abcdef01234567")
+    assert !is_hex40("0123456789ABCDEF0123456789abcdef01234567")
+    assert !is_hex40("abc")
+    assert is_false("off")
+    assert !is_false("true")
+}
+
+priv fn sh(dir: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    text(checked(git(dir, move args))?.stdout)?.trim()
+}
+
+// Real Git on the real filesystem. HOME must be on Btrfs for the snapshot half.
+test "seed, hit, isolation, existing branch, miss, remove" {
+    provide { std.sys.Host, std.os.Libc, Btrfs } {
+        let t = std.r#test.TempDir.new_in("${env_or("HOME", "/")}/.cache", "cow-blood-test-")?
+        let base = std.r#test.TempDir.keep(move t)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let repo = "$base/repo"
+        std.sys.Fs.make_dir_all("$repo/sub")?
+        let _ = sh(repo, ["init", "-q", "-b", "main"])?
+        std.sys.write_text("$repo/a.txt", "one\n")?
+        std.sys.write_text("$repo/sub/b.txt", "two\n")?
+        let _ = sh(repo, ["add", "-A"])?
+        let _ = sh(repo, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init"])?
+        let head = sh(repo, ["rev-parse", "HEAD"])?
+        let d = describe(repo, "HEAD", "$base/cache")?
+        let files = "$base/seed/files"
+        std.sys.Fs.make_dir_all("$base/seed")?
+        create_subvolume(files)?
+        let _ = checked(seed_git(repo, files, "$base/seed/index", ["read-tree", "--reset", "-u", d.tree.clone()]))?
+        assert !uses_filter(repo, "$base/seed/index")?
+        std.sys.write_text("$base/seed/meta", "${wall_seconds()}\n")?
+        set_read_only(files, true)?
+
+        for existing in [false, true] {
+            let dest = "$base/wt-$existing"
+            if existing { let _ = sh(repo, ["branch", "old"])? }
+            let a = Add {
+                repo: repo.clone(), dest: dest.clone(), branch: if existing { "old" } else { "new" },
+                existing, ref: "HEAD",
+            }
+            let register: Vec<str> = ["worktree", "add", "--no-checkout", "--quiet"]
+            register.append_move(target_args(a))
+            let _ = checked(git(repo, move register))?
+            populate(a, "$base/seed", "$base/.stage")?
+            assert sh(dest, ["status", "--porcelain"])? == ""
+            assert sh(dest, ["rev-parse", "HEAD"])? == head
+            std.sys.write_text("$dest/a.txt", "changed\n")?
+            assert std.sys.Fs.read_text("$files/a.txt")? == "one\n"
+            assert std.sys.Fs.read_text("$repo/a.txt")? == "one\n"
+            assert sh(dest, ["status", "--porcelain"])? == "M a.txt"
+            assert (try { remove(repo, dest, false)?; false } catch { Problem { .. } => true, _ => ? })
+            remove(repo, dest, true)?
+            assert !std.sys.Fs.exists(dest)?
+        }
+
+        // A tree with a filter attribute must never be seeded.
+        std.sys.write_text("$repo/.gitattributes", "*.txt filter=lfs\n")?
+        let _ = sh(repo, ["add", "-A"])?
+        assert uses_filter(repo, "$repo/.git/index")?
+        discard(files)
+    }
+}

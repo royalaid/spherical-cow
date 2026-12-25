@@ -1,0 +1,305 @@
+namespace cowblood
+
+priv const CONFIG_REGEX: str = r"^(core\.(autocrlf|eol|symlinks|safecrlf|checkroundtripencoding|precomposeunicode|ignorecase|filemode|attributesfile|sparsecheckout)|filter\.|lfs\.|extensions\.|submodule\.recurse)"
+
+bundle Host = { std.sys.Host, std.os.Libc, Btrfs }
+
+priv struct Repo { common: str, hook: str, commit: str, tree: str, bucket: str }
+
+priv fn env_or(name: str, other: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { other.clone() } else { v }
+}
+
+priv fn cache_root() -> str needs { std.sys.Env } {
+    env_or("GIT_COW_CACHE_DIR", "${env_or("HOME", "/")}/.cache/cow-blood")
+}
+
+priv fn is_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0..40u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn hex16(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    std.enc.hex_str(sum[0..8])
+}
+
+priv fn describe(repo: str, ref: str, root: str) -> Repo
+    needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let out = checked(git(repo, [
+        "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-object-format",
+        "--git-path", "hooks/post-index-change", "$ref^{commit}", "$ref^{tree}",
+    ]))?
+    let f = text(out.stdout)?.split("\n")
+    if f.len() != 6 || f[1] != "sha1" || !is_hex40(f[3]) || !is_hex40(f[4]) {
+        fail Problem { why: "unsupported repository layout" }
+    }
+    Repo {
+        common: f[0].clone(), hook: f[2].clone(), commit: f[3].clone(), tree: f[4].clone(),
+        bucket: "$root/${hex16(f[0])}",
+    }
+}
+
+priv fn is_false(v: str) -> bool { v == "false" || v == "no" || v == "off" || v == "0" }
+
+/// Hash of everything outside the tree that changes checked-out bytes: config and attribute files.
+priv fn fingerprint(repo: str, common: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let out = output(git(repo, ["config", "--null", "--get-regexp", CONFIG_REGEX]))?
+    let attributes = "${env_or("XDG_CONFIG_HOME", "${env_or("HOME", "/")}/.config")}/git/attributes"
+    for item in text(out.stdout)?.split("\0") {
+        let at = item.find("\n") ?? item.len()
+        let key: view str = item[..at]
+        let value: view str = if at < item.len() { item[at + 1..] } else { "" }
+        if (key == "core.sparsecheckout" || key == "submodule.recurse") && !is_false(value) {
+            fail Problem { why: "unsupported config: $key" }
+        }
+        if key == "core.attributesfile" {
+            attributes = if value.starts_with("~/") { "${env_or("HOME", "/")}/${value[2..]}" } else { "$value" }
+        }
+    }
+    let system = text(output(git(repo, ["var", "GIT_ATTR_SYSTEM"]))?.stdout)?.trim()
+    let all = std.bytes.Bytes.from_vec(out.stdout.clone())
+    for path in [system, "$common/info/attributes", attributes] {
+        all.push_byte(0)
+        if !path.is_empty() && std.sys.Fs.exists(path)? { std.sys.Fs.read_into(path, mut all)? }
+    }
+    hex16(all)
+}
+
+priv fn hook_active(path: str) -> bool needs { std.sys.Fs } {
+    // The Rust tool also recognises one no-op hook router; here any executable hook means stock Git.
+    let st = try std.sys.Fs.stat(path)
+    match st { .Ok(s) => (s.mode & 0o111) != 0, .Err(_) => false }
+}
+
+priv fn seed_ready(seed: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists("$seed/files") ?? false) && (std.sys.Fs.exists("$seed/meta") ?? false)
+}
+
+/// Any `filter` attribute (LFS and friends) makes a tree ineligible.
+priv fn uses_filter(repo: str, index: str) -> bool
+    needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let ls = git(repo, ["ls-files", "-z"])
+    with_index(mut ls, index)
+    let names = checked(ls)?.stdout
+    let attr = git(repo, ["check-attr", "--cached", "--all", "-z", "--stdin"])
+    with_index(mut attr, index)
+    // write_all drains stdout while stdin is full, so large trees cannot deadlock here.
+    let child = std.sys.spawn_io(attr, std.sys.SpawnOptions.piped())?
+    child.write_all(names) catch { e => { child.abort(); fail e } }
+    let done = child.close()?
+    if !ok(done.status) { fail Problem { why: "git check-attr failed" } }
+    let fields = done.stdout.split("\0")
+    let i: u64 = 1
+    while i < fields.len() {
+        if fields[i] == "filter" { return true }
+        i += 3
+    }
+    false
+}
+
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn sleep_past(second: i64) needs { std.sys.Clock } {
+    let left = (second + 1) * 1_000_000_000 + 50_000_000 - std.sys.Clock.wall().ns
+    if left > 0 && left < 2_000_000_000 { std.sys.Clock.sleep(std.time.nanos(left.to_u64())) }
+}
+
+priv fn seed_git(repo: str, files: str, index: str, move tail: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let args: Vec<str> = []
+    for c in ["index.version=2", "index.skipHash=false", "core.splitIndex=false", "core.untrackedCache=false",
+              "core.fsmonitor=false", "core.sparseCheckout=false", "core.hooksPath=/dev/null",
+              "checkout.workers=0", "submodule.recurse=false"] {
+        args.push("-c")
+        args.push(c.clone())
+    }
+    args.push("--work-tree=$files")
+    args.append_move(move tail)
+    let cmd = git(repo, move args)
+    with_index(mut cmd, index)
+    cmd
+}
+
+/// Best effort: a seed or stage is a subvolume with only ordinary files in it.
+priv fn discard(files: str) needs { std.sys.Fs, std.sys.Stdio, Btrfs } {
+    if std.sys.Fs.exists(files) ?? false {
+        try {
+            set_read_only(files, false)?
+            std.sys.Fs.remove_tree(files)?
+        } catch {
+            Problem { why } => std.sys.Stdio.eprintln("cow-blood: left $files behind: $why"),
+            std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("cow-blood: left $path behind: ${kind.message()}"),
+        }
+    }
+}
+
+/// Builds the read-only seed for `ref`. Returns "built" or "exists".
+priv fn warm(repo: str, ref: str) -> str needs { Host } fails { std.sys.IoError, Problem } {
+    let root = cache_root()
+    std.sys.Fs.make_dir_all(root)?
+    if btrfs_uuid(root) is .None { fail Problem { why: "cache is not on Btrfs" } }
+    let d = describe(repo, ref, root)?
+    if hook_active(d.hook) { fail Problem { why: "post-index-change hook" } }
+    let fp = fingerprint(repo, d.common)?
+    let seed = "${d.bucket}/${d.tree}-$fp"
+    std.sys.Fs.make_dir_all(d.bucket)?
+    std.sys.Fs.with_lock("${d.bucket}/.build.lock", .Exclusive) {
+        if seed_ready(seed) { return "exists" }
+        let stage = "${d.bucket}/.staging-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir(stage)?
+        let files = "$stage/files"
+        let index = "$stage/index"
+        errdefer {
+            discard(files)
+            let _ = try std.sys.Fs.remove_tree(stage)
+        }
+        create_subvolume(files)?
+        let _ = checked(seed_git(repo, files, index, ["read-tree", d.tree.clone()]))?
+        if uses_filter(repo, index)? { fail Problem { why: "tree uses a checkout filter" } }
+        std.sys.Fs.remove(index)?
+        let _ = checked(seed_git(repo, files, index, ["read-tree", "--reset", "-u", d.tree.clone()]))?
+        // Proves the hit path can parse it, and drops nothing if it cannot.
+        let probe = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(index, mut probe)?
+        patch_dev(mut probe, 0)?
+        let built = wall_seconds()
+        // Files must be older than any index written later, or Git treats them as racily clean.
+        sleep_past(built)
+        set_read_only(files, true)?
+        std.sys.write_text("$stage/meta", "$built\n")?
+        std.sys.Fs.rename(stage, seed)?
+        "built"
+    }?
+}
+
+priv struct Add { repo: str, dest: str, branch: str, existing: bool, ref: str }
+priv struct Report { mode: str, why: str }
+
+priv fn stock(a: Add, mode: str, why: str) -> Report needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let args: Vec<str> = ["-c", "checkout.workers=0", "worktree", "add", "--quiet"]
+    args.append_move(target_args(a))
+    if !passthrough(git(a.repo, move args))? { fail Problem { why: "git worktree add failed" } }
+    Report { mode: mode.clone(), why: why.clone() }
+}
+
+priv fn target_args(a: Add) -> Vec<str> {
+    if a.existing { ["--", a.dest.clone(), a.branch.clone()] }
+    else { ["-b", a.branch.clone(), "--", a.dest.clone(), a.ref.clone()] }
+}
+
+priv fn background_warm(repo: str, commit: str) needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["warm", repo.clone(), "--ref", commit.clone()]
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        let child = std.sys.spawn_io(cmd, .{
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        match move child.detach() { .Ok(_) => {}, .Err(e) => (move e).child.abort() }
+    } catch {
+        // The worktree itself is unaffected; the next add simply misses again.
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("cow-blood: no background warm: $path: ${kind.message()}"),
+    }
+}
+
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn occupied(dest: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dest) ?? true) { return false }
+    let listed = try std.sys.Fs.list(dest)
+    match listed { .Ok(names) => !names.is_empty(), .Err(_) => true }
+}
+
+/// Swaps a snapshot of the seed in for the empty worktree Git just registered.
+priv fn populate(a: Add, seed: str, stage: str) needs { Host } fails { std.sys.IoError, Problem } {
+    let link = "${a.dest}/.git"
+    let dotgit = std.sys.Fs.read_text(link) catch { std.Malformed { .. } => fail Problem { why: "bad .git file" }, e => fail e }
+    if !dotgit.starts_with("gitdir: ") { fail Problem { why: "bad .git file" } }
+    let admin = dotgit[8..].trim()
+    snapshot("$seed/files", stage)?
+    // Not write_text: that one calls fsync, about 3 ms here.
+    std.sys.Fs.write_atomic("$stage/.git", dotgit)?
+    std.sys.Fs.remove(link)?
+    std.os.rmdir(a.dest) catch { std.os.Errno { code } => fail Problem { why: "cannot replace ${a.dest} (errno $code)" } }
+    std.sys.Fs.rename(stage, a.dest)?
+    let index = "$admin/index"
+    if std.sys.Env.var("COW_BLOOD_COPY_INDEX") is .Some(_) {
+        // Experiment: a stock Git build never compares st_dev, so the seed's index is already right.
+        let _ = std.sys.Fs.copy_file("$seed/index", index)?
+    } else {
+        patch_index_file("$seed/index", index, std.sys.Fs.stat(a.dest)?.dev)?
+    }
+    let built = std.num.parse_i64((std.sys.Fs.read_text("$seed/meta") ?? "").trim()) ?? 0
+    if std.sys.Fs.stat(index)?.modified.ns / 1_000_000_000 <= built {
+        sleep_past(built)
+        std.sys.Fs.set_times(index, .Now, .Now)?
+    }
+}
+
+priv fn add(a: Add) -> Report needs { Host } fails { std.sys.IoError, Problem } {
+    if occupied(a.dest) { return stock(a, "plain_nonempty", "destination is not empty")? }
+    let root = cache_root()
+    std.sys.Fs.make_dir_all(root)?
+    let from = btrfs_uuid(root)
+    if from is .None || btrfs_uuid(parent(a.dest)) != from {
+        return stock(a, "plain_non_cow_fs", "cache and destination do not share a Btrfs filesystem")?
+    }
+    let ref: view str = if a.existing { a.branch } else { a.ref }
+    let d = describe(a.repo, ref, root) catch {
+        Problem { why } => return stock(a, "plain_describe_failed", why)?,
+        e => fail e,
+    }
+    if hook_active(d.hook) { return stock(a, "plain_index_hook", "post-index-change hook")? }
+    let fp = fingerprint(a.repo, d.common) catch {
+        Problem { why } => return stock(a, "plain_unsupported_config", why)?,
+        e => fail e,
+    }
+    let seed = "${d.bucket}/${d.tree}-$fp"
+    if !seed_ready(seed) {
+        if std.sys.Env.var("COW_BLOOD_NO_WARM") is .None { background_warm(a.repo, d.commit) }
+        return stock(a, "plain_cache_miss", "no seed for this tree")?
+    }
+    let fresh = !a.existing
+        && !ok(output(git(a.repo, ["show-ref", "--verify", "--quiet", "refs/heads/${a.branch}"]))?.status)
+    let register: Vec<str> = ["worktree", "add", "--no-checkout", "--quiet"]
+    register.append_move(target_args(a))
+    let _ = checked(git(a.repo, move register))?
+    let stage = "${parent(a.dest)}/.${std.path.file_name(a.dest) ?? "wt"}.cow-stage-${std.sys.Process.pid()}"
+    let failed: Option<str> = try {
+        populate(a, seed, stage)?
+        .None
+    } catch {
+        Problem { why } => .Some(why),
+        std.sys.IoError { path, kind } => .Some("$path: ${kind.message()}"),
+    }
+    if failed is .Some(why) {
+        // Undo our own registration, then let Git do the whole job.
+        discard(stage)
+        let _ = output(git(a.repo, ["worktree", "remove", "--force", "--", a.dest.clone()]))?
+        if std.sys.Fs.exists(a.dest)? { std.sys.Fs.remove_tree(a.dest)? }
+        if fresh { let _ = output(git(a.repo, ["branch", "-D", "--", a.branch.clone()]))? }
+        return stock(a, "plain_after_error", why)?
+    }
+    let hooked = passthrough(git(a.dest, [
+        "hook", "run", "--ignore-missing", "post-checkout", "--",
+        "0000000000000000000000000000000000000000", d.commit.clone(), "1",
+    ]))?
+    if !hooked { fail Problem { why: "post-checkout hook failed" } }
+    Report { mode: "exact_hit", why: "" }
+}
+
+/// Git's own safety rules apply: a dirty worktree is refused without --force. The branch is kept.
+priv fn remove(repo: str, dest: str, force: bool) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push("--")
+    args.push(dest.clone())
+    if !passthrough(git(repo, move args))? { fail Problem { why: "git worktree remove failed" } }
+}

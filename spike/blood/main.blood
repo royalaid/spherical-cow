@@ -1,0 +1,78 @@
+namespace cowblood
+
+priv const HELP: str = """
+cow-blood: spike of spherical-cow's Btrfs worktrees in Blood
+
+  cow-blood warm <repo> [--ref <ref>]
+  cow-blood add <repo> <dest> (--branch <new> [--ref <ref>] | --existing-branch <name>)
+  cow-blood remove <repo> <dest> [--force]
+
+Paths must be absolute. GIT_COW_CACHE_DIR sets the seed cache.
+"""
+
+priv fn option(args: Vec<str>, name: str, other: str) -> str fails { Problem } {
+    for i in 0..args.len() {
+        if args[i] == name {
+            if i + 1 >= args.len() { fail Problem { why: "$name needs a value" } }
+            return args[i + 1].clone()
+        }
+    }
+    other.clone()
+}
+
+priv fn absolute(path: str) -> str fails { Problem } {
+    if !path.starts_with("/") { fail Problem { why: "expected an absolute path, got $path" } }
+    std.path.normalize(path)
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("  ")
+    std.json.push_str(mut out, name)
+    out.push_str(": ")
+    std.json.push_str(mut out, value)
+    out.push_str(",\n")
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Host } fails { std.sys.IoError, Problem } {
+    let start = std.sys.Clock.now()
+    if args.len() >= 2 && args[0] == "warm" {
+        let status = warm(absolute(args[1])?, option(args, "--ref", "HEAD")?)?
+        std.sys.Stdio.write_out("{\"status\": \"$status\"}\n")?
+        return 0
+    }
+    if args.len() >= 3 && args[0] == "add" {
+        let old = option(args, "--existing-branch", "")?
+        let new = option(args, "--branch", "")?
+        if old.is_empty() == new.is_empty() { fail Problem { why: "pass one of --branch or --existing-branch" } }
+        let existing = !old.is_empty()
+        let a = Add {
+            repo: absolute(args[1])?, dest: absolute(args[2])?, branch: if existing { old } else { new },
+            existing, ref: option(args, "--ref", "HEAD")?,
+        }
+        let r = add(a)?
+        let us = (std.sys.Clock.now() - start) / 1000
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        put_field(mut out, "worktree", a.dest)
+        put_field(mut out, "mode", r.mode)
+        put_field(mut out, "why", r.why)
+        out.push_str("  \"us\": $us\n}\n")
+        std.sys.Stdio.write_out(out)?
+        return 0
+    }
+    if args.len() >= 3 && args[0] == "remove" {
+        remove(absolute(args[1])?, absolute(args[2])?, args.contains("--force"))?
+        return 0
+    }
+    std.sys.Stdio.eprintln(HELP)
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Btrfs } {
+        try { run(std.os.args())? } catch {
+            Problem { why } => { std.sys.Stdio.eprintln("cow-blood: $why"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("cow-blood: $path: ${kind.message()}"); 1 },
+        }
+    }
+}
