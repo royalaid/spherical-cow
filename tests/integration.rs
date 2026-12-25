@@ -588,7 +588,7 @@ fn workspace_hook_router_keeps_the_fast_path() {
     let shim = router.join("post-index-change");
     // `true` stands in for the router: Git runs the shim, the wording is what is under test.
     let old = "#!/bin/sh\nexec true /x/workspace.py hook post-index-change \"$@\"\n";
-    let gated = "#!/bin/sh\nexec true hook-gate workspace-git python3 '/x y/workspace.py' post-index-change \"$@\"\n";
+    let gated = "#!/bin/sh\nexec true hook-gate workspace-git python3 '/x y (x86)/workspace.py' post-index-change \"$@\"\n";
     let foreign = "#!/bin/sh\ntrue mine\nexec true /x/workspace.py post-index-change \"$@\"\n";
 
     let run = |args: &[&std::ffi::OsStr]| -> serde_json::Value {
@@ -618,10 +618,13 @@ fn workspace_hook_router_keeps_the_fast_path() {
 
     write_hook(&shim, foreign);
     assert_eq!(mode("foreign"), "plain_index_hook");
+    let same_line = "#!/bin/sh\nexec true; exec true /x/workspace.py post-index-change \"$@\"\n";
+    write_hook(&shim, same_line);
+    assert_eq!(mode("same-line"), "plain_index_hook");
     write_hook(&shim, gated);
     write_hook(&previous.join("post-index-change"), "#!/bin/sh\nexit 0\n");
     assert_eq!(mode("real-previous"), "plain_index_hook");
     let events = fs::read_to_string(cache.join("events.jsonl")).unwrap();
-    assert_eq!(events.matches("\"plain_index_hook\"").count(), 2, "{events}");
+    assert_eq!(events.matches("\"plain_index_hook\"").count(), 3, "{events}");
     cleanup_cache(&cache);
 }

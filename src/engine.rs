@@ -199,7 +199,10 @@ fn is_workspace_router_shim(body: &str) -> bool {
     };
     let rest = rest.trim_end();
     let rest = rest.strip_suffix(" hook").unwrap_or(rest).trim_end();
-    command.starts_with("exec ") && rest.trim_end_matches(['\'', '"']).ends_with("workspace.py")
+    // A second command on the same line could be a real hook, so allow no shell operators.
+    command.starts_with("exec ")
+        && !rest.contains([';', '&', '|', '<', '>', '$', '`'])
+        && rest.trim_end_matches(['\'', '"']).ends_with("workspace.py")
 }
 
 /// True when a real executable `post-index-change` hook exists (ignoring no-op hook routers).
