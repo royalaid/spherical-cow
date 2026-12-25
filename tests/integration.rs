@@ -557,3 +557,71 @@ fn add_prints_only_json_on_a_cache_miss() {
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
     assert!(report["mode"].as_str().unwrap().starts_with("plain_"));
 }
+
+/// `workspace.py` routes every hook, so its `post-index-change` shim must not cost a repo its seed
+/// unless a hook the user had before is really there. Covers both shim wordings in the wild.
+#[cfg(unix)]
+#[test]
+fn workspace_hook_router_keeps_the_fast_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((td, _)) = make_cow_tempdir() else {
+        return;
+    };
+    let root = fs::canonicalize(td.path()).unwrap();
+    let repo = root.join("repo");
+    let cache = root.join("cache");
+    init_sample_repo(&repo, "router");
+    let router = repo.join(".git/workspace-hooks");
+    let previous = repo.join(".git/previous-hooks");
+    fs::create_dir_all(&router).unwrap();
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(
+        router.join("settings.json"),
+        serde_json::json!({"previous": previous, "primary": repo}).to_string(),
+    )
+    .unwrap();
+    git(&repo, &["config", "core.hooksPath", router.to_str().unwrap()]);
+    let write_hook = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let shim = router.join("post-index-change");
+    // `true` stands in for the router: Git runs the shim, the wording is what is under test.
+    let old = "#!/bin/sh\nexec true /x/workspace.py hook post-index-change \"$@\"\n";
+    let gated = "#!/bin/sh\nexec true hook-gate workspace-git python3 '/x y/workspace.py' post-index-change \"$@\"\n";
+    let foreign = "#!/bin/sh\ntrue mine\nexec true /x/workspace.py post-index-change \"$@\"\n";
+
+    let run = |args: &[&std::ffi::OsStr]| -> serde_json::Value {
+        let out = Command::new(bin())
+            .args(args)
+            .env("GIT_COW_CACHE_DIR", &cache)
+            .env("GIT_COW_MIN_FILES", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let mode = |name: &str| -> String {
+        let wt = root.join(name);
+        run(&["add".as_ref(), "--detach".as_ref(), repo.as_os_str(), wt.as_os_str()])["mode"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    write_hook(&shim, gated);
+    let warm = run(&["warm".as_ref(), repo.as_os_str()]);
+    assert_eq!(warm[0]["status"], "built", "{warm}");
+    assert!(mode("gated").ends_with("exact_hit"));
+    write_hook(&shim, old);
+    assert!(mode("old").ends_with("exact_hit"));
+
+    write_hook(&shim, foreign);
+    assert_eq!(mode("foreign"), "plain_index_hook");
+    write_hook(&shim, gated);
+    write_hook(&previous.join("post-index-change"), "#!/bin/sh\nexit 0\n");
+    assert_eq!(mode("real-previous"), "plain_index_hook");
+    let events = fs::read_to_string(cache.join("events.jsonl")).unwrap();
+    assert_eq!(events.matches("\"plain_index_hook\"").count(), 2, "{events}");
+    cleanup_cache(&cache);
+}
