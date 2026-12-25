@@ -183,6 +183,28 @@ pub fn describe_repo(cwd: &Path, ref_name: &str, cache_dir: &Path) -> Option<Rep
     })
 }
 
+/// True for the `post-index-change` shim written by `workspace.py`, in both wordings it has used:
+/// `workspace.py hook post-index-change "$@"` and, through `auspex hook-gate`,
+/// `workspace.py post-index-change "$@"`.
+fn is_workspace_router_shim(body: &str) -> bool {
+    let mut commands = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let (Some(command), None) = (commands.next(), commands.next()) else {
+        return false;
+    };
+    let Some(rest) = command.strip_suffix("post-index-change \"$@\"") else {
+        return false;
+    };
+    let rest = rest.trim_end();
+    let rest = rest.strip_suffix(" hook").unwrap_or(rest).trim_end();
+    // A second command on the same line could be a real hook, so allow no shell operators.
+    command.starts_with("exec ")
+        && !rest.contains([';', '&', '|', '<', '>', '$', '`'])
+        && rest.trim_end_matches(['\'', '"']).ends_with("workspace.py")
+}
+
 /// True when a real executable `post-index-change` hook exists (ignoring no-op hook routers).
 pub fn has_real_index_hook(hook_path: &Path) -> bool {
     if env::var("GIT_COW_IGNORE_INDEX_HOOK")
@@ -205,7 +227,7 @@ pub fn has_real_index_hook(hook_path: &Path) -> bool {
             fs::read_to_string(hook_path),
             fs::read_to_string(&settings_file),
         ) {
-            if body.contains("hook post-index-change") {
+            if is_workspace_router_shim(&body) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&settings_raw) {
                     let prev = val.get("previous").and_then(|v| v.as_str()).unwrap_or("");
                     if prev.is_empty() {
@@ -1402,6 +1424,22 @@ pub fn add_worktree(repo: &Path, dest: &Path, opts: &AddOptions) -> io::Result<A
 
     let fallback = |mode: &str, kind: BackendKind| -> io::Result<AddReport> {
         plain_worktree_add(&repo_abs, &dest_abs, opts)?;
+        // These repos never get a seed, which looks healthy from outside, so leave a trace of why.
+        if matches!(
+            mode,
+            "plain_describe_failed" | "plain_index_hook" | "plain_unsupported_config"
+        ) {
+            log_event(
+                &cache_root(Some(&dest_abs)),
+                serde_json::json!({
+                    "event": mode,
+                    "backend": kind.as_str(),
+                    "repo": repo_abs.join(".git").to_string_lossy(),
+                    "worktree": dest_abs.to_string_lossy(),
+                    "ms": (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+                }),
+            );
+        }
         let copied = if opts.copy_ignored {
             Some(fs_ops::copy_ignored_caches(
                 &repo_abs,
