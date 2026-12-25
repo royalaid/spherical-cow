@@ -486,6 +486,7 @@ fn copy_ignored_does_not_hand_cargo_a_stale_binary() {
     let copy = Command::new(bin()).arg("copy-ignored").arg(&src).arg(&dst).output().unwrap();
     assert!(copy.status.success(), "{}", String::from_utf8_lossy(&copy.stderr));
     assert!(dst.join("node_modules/pkg.js").is_file());
+    assert!(!dst.join("target").exists(), "target must not be copied by default");
 
     cargo_build(&dst);
     let exe = dst.join("target/debug").join(format!("demo{}", std::env::consts::EXE_SUFFIX));
