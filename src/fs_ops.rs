@@ -520,22 +520,25 @@ fn dedupe_in_pool(roots: &[PathBuf], opts: &DedupeOptions) -> io::Result<DedupeR
     /// Files with identical extents. Reading one of them stands for all.
     type Shared = Vec<PathBuf>;
 
-    fn sha256_file(path: &Path, limiter: &IoLimiter) -> io::Result<[u8; 32]> {
-        let mut f = fs::File::open(path)?;
-        let mut left = f.metadata()?.len();
+    /// Hash the first `len` bytes; the file may be growing.
+    fn sha256_file(path: &Path, len: u64, limiter: &IoLimiter) -> io::Result<[u8; 32]> {
+        if limiter.out_of_time() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut f = fs::File::open(path)?.take(len);
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
-            if left > 0 && !limiter.acquire(left.min(buf.len() as u64)) {
+        let mut buf = vec![0u8; len.min(1 << 20) as usize];
+        while f.limit() > 0 {
+            if !limiter.acquire(f.limit().min(buf.len() as u64)) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let n = f.read(&mut buf)?;
             if n == 0 {
-                return Ok(hasher.finalize().into());
+                break;
             }
             hasher.update(&buf[..n]);
-            left = left.saturating_sub(n as u64);
         }
+        Ok(hasher.finalize().into())
     }
 
     let started = std::time::Instant::now();
@@ -635,7 +638,7 @@ fn dedupe_in_pool(roots: &[PathBuf], opts: &DedupeOptions) -> io::Result<DedupeR
         }
     };
 
-    // Each size is finished before the next, biggest first, so a run cut short has still freed
+    // Each thread takes the biggest size left and finishes it, so a run cut short has still freed
     // what it could.
     let mut sizes: Vec<(u64, Vec<PathBuf>)> =
         by_size.into_iter().filter(|(_, paths)| paths.len() >= 2).collect();
@@ -647,7 +650,7 @@ fn dedupe_in_pool(roots: &[PathBuf], opts: &DedupeOptions) -> io::Result<DedupeR
         }
         let mut by_hash: HashMap<[u8; 32], Vec<Shared>> = HashMap::new();
         for set in sets {
-            if let Some(digest) = set.iter().find_map(|p| sha256_file(p, &limiter).ok()) {
+            if let Some(digest) = set.iter().find_map(|p| sha256_file(p, len, &limiter).ok()) {
                 by_hash.entry(digest).or_default().push(set);
             }
         }
