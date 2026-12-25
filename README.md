@@ -67,6 +67,7 @@ cow-wt copy-ignored /path/to/main-checkout /path/to/new-worktree
 cow-wt du /path/to/wt1 /path/to/wt2
 
 # Linux Btrfs only: deduplicate existing worktrees in-place via kernel FIDEDUPERANGE
+# Capped at 50 MiB/s, and pauses while the machine is stalled on disk (see `cow-wt dedupe --help`)
 cow-wt dedupe /path/to/worktrees
 
 # Prune old seeds and pool slots (and aged build store entries, if you use the optional store)

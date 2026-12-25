@@ -806,7 +806,15 @@ mod linux {
     }
 
     /// Linux `FIDEDUPERANGE` ioctl (`_IOWR(0x94, 54, struct file_dedupe_range)`).
-    pub fn dedupe_file_pair(src: &Path, dst: &Path, file_len: u64) -> io::Result<u64> {
+    ///
+    /// Share `dst`'s blocks with `src` where the kernel finds the bytes equal. `admit` is asked
+    /// before each chunk with the bytes about to be read; false stops early.
+    pub fn dedupe_file_pair(
+        src_file: &fs::File,
+        dst: &Path,
+        file_len: u64,
+        admit: &dyn Fn(u64) -> bool,
+    ) -> io::Result<u64> {
         const FIDEDUPERANGE: libc::c_ulong = 0xc018_9436;
         const CHUNK_LEN: u64 = 16 * 1024 * 1024;
 
@@ -829,7 +837,6 @@ mod linux {
             info: [FileDedupeRangeInfo; 1],
         }
 
-        let src_file = File::open(src)?;
         let dst_file = File::open(dst)
             .or_else(|_| fs::OpenOptions::new().read(true).write(true).open(dst))?;
 
@@ -837,6 +844,10 @@ mod linux {
         let mut offset = 0u64;
         while offset < file_len {
             let chunk = (file_len - offset).min(CHUNK_LEN);
+            // The kernel reads both copies to compare them.
+            if !admit(chunk * 2) {
+                break;
+            }
             let mut req = FileDedupeRangeOne {
                 src_offset: offset,
                 src_length: chunk,
@@ -1281,8 +1292,13 @@ pub fn stat_dev(_path: &Path) -> io::Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn dedupe_file_pair(src: &Path, dst: &Path, file_len: u64) -> io::Result<u64> {
-    linux::dedupe_file_pair(src, dst, file_len)
+pub fn dedupe_file_pair(
+    src: &fs::File,
+    dst: &Path,
+    file_len: u64,
+    admit: &dyn Fn(u64) -> bool,
+) -> io::Result<u64> {
+    linux::dedupe_file_pair(src, dst, file_len, admit)
 }
 
 /// Remove a directory or (possibly read-only) Btrfs subvolume unprivileged.
@@ -2674,7 +2690,7 @@ pub enum ExtentDevice {
 }
 
 /// Physical extent record returned by OS extent-mapping queries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
 pub enum PhysicalExtent {
     /// Uncompressed physical extent `[start, start + len)` on `dev` (safe for interval union).

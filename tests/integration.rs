@@ -430,6 +430,23 @@ fn cow_exact_hit_delta_hit_t3_layout_and_copy_ignored() {
         assert_eq!(fs::metadata(&f2).unwrap().ino(), ino_before);
         assert_eq!(fs::metadata(&f2).unwrap().mtime_nsec(), mtime_before);
 
+        // A second run sees the shared storage and has nothing left to read. A new copy joins the
+        // storage most files use, even though its path sorts first.
+        let f0 = root.join("dup0");
+        fs::create_dir_all(&f0).unwrap();
+        for want in [0, 1] {
+            let again = Command::new(bin())
+                .arg("dedupe")
+                .args([&f0, &d1, &d2])
+                .output()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+            assert_eq!(json["files_already_shared"], 1, "{json}");
+            assert_eq!(json["files_deduped"], want, "{json}");
+            assert_eq!(json["errors"], 0, "{json}");
+            fs::write(f0.join("a.bin"), &big).unwrap();
+        }
+
         let du2 = Command::new("btrfs")
             .args(["filesystem", "du", "-s", "--raw"])
             .arg(&f1)

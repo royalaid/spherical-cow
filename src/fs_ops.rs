@@ -1,6 +1,7 @@
 //! Ecosystem-backed CoW filesystem utilities:
 //! - `copy_ignored_caches`: parallel reflink cloning via `reflink-copy` + `rayon`
-//! - `dedupe_trees`: parallel in-place Linux kernel `FIDEDUPERANGE` deduplication via `rayon` + `sha2`
+//! - `dedupe_trees`: parallel in-place Linux kernel `FIDEDUPERANGE` deduplication via `rayon` + `sha2`,
+//!   held to `io_limit`'s rate and pressure limits
 
 use crate::platform;
 use rayon::prelude::*;
@@ -463,62 +464,30 @@ fn fallback_allocated_bytes(path: &Path, logical_len: u64) -> u64 {
 pub struct DedupeReport {
     pub dry_run: bool,
     pub files_scanned: u64,
+    /// Files that already shared all their storage with another scanned file.
+    pub files_already_shared: u64,
     pub duplicate_groups: u64,
     pub files_deduped: u64,
     pub bytes_deduped: u64,
     pub mib_deduped: f64,
+    /// Files deleted or replaced while the run was going.
+    pub files_vanished: u64,
     pub errors: u64,
+    /// The time limit ended the run early; run it again to carry on.
+    pub stopped_early: bool,
+    pub paused_secs: u64,
+    pub elapsed_secs: u64,
+}
+
+pub struct DedupeOptions {
+    pub min_size: u64,
+    pub dry_run: bool,
+    pub threads: usize,
+    pub limits: crate::io_limit::IoLimits,
 }
 
 #[cfg(target_os = "linux")]
-pub fn dedupe_trees(roots: &[PathBuf], min_size: u64, dry_run: bool) -> io::Result<DedupeReport> {
-    use crate::platform;
-    use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
-    use std::fs::File;
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-
-    fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
-        let mut f = File::open(path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Ok(hasher.finalize().into())
-    }
-
-    fn collect_regular_files(roots: &[PathBuf], min_size: u64) -> Vec<(u64, u64, u64, PathBuf)> {
-        let mut out = Vec::new();
-        for root in roots {
-            let mut stack = vec![root.clone()];
-            while let Some(dir) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&dir) else { continue };
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if entry.file_name() == ".git" {
-                        continue;
-                    }
-                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    if meta.is_dir() {
-                        stack.push(path);
-                    } else if meta.is_file() && meta.len() >= min_size {
-                        out.push((meta.len(), meta.dev(), meta.ino(), path));
-                    }
-                }
-            }
-        }
-        out
-    }
-
+pub fn dedupe_trees(roots: &[PathBuf], opts: &DedupeOptions) -> io::Result<DedupeReport> {
     if roots.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -533,96 +502,180 @@ pub fn dedupe_trees(roots: &[PathBuf], min_size: u64, dry_run: bool) -> io::Resu
             ));
         }
     }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(opts.threads.max(1))
+        .build()
+        .map_err(io::Error::other)?
+        .install(|| dedupe_in_pool(roots, opts))
+}
 
-    let files = collect_regular_files(roots, min_size);
-    let files_scanned = files.len() as u64;
+#[cfg(target_os = "linux")]
+fn dedupe_in_pool(roots: &[PathBuf], opts: &DedupeOptions) -> io::Result<DedupeReport> {
+    use crate::io_limit::IoLimiter;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
 
-    let mut by_size: HashMap<u64, Vec<(u64, u64, PathBuf)>> = HashMap::new();
-    for (len, dev, ino, path) in files {
-        by_size.entry(len).or_default().push((dev, ino, path));
-    }
+    /// Files with identical extents. Reading one of them stands for all.
+    type Shared = Vec<PathBuf>;
 
-    let size_candidates: Vec<(u64, Vec<(u64, u64, PathBuf)>)> = by_size
-        .into_iter()
-        .filter(|(_, group)| group.len() >= 2)
-        .collect();
-
-    let hashed: Vec<(u64, [u8; 32], u64, u64, PathBuf)> = size_candidates
-        .into_par_iter()
-        .flat_map(|(len, group)| {
-            group
-                .into_par_iter()
-                .filter_map(move |(dev, ino, path)| {
-                    sha256_file(&path)
-                        .ok()
-                        .map(|digest| (len, digest, dev, ino, path))
-                })
-        })
-        .collect();
-
-    let mut by_hash: HashMap<(u64, [u8; 32]), Vec<(u64, u64, PathBuf)>> = HashMap::new();
-    for (len, digest, dev, ino, path) in hashed {
-        by_hash.entry((len, digest)).or_default().push((dev, ino, path));
-    }
-
-    let dup_groups: Vec<(u64, Vec<(u64, u64, PathBuf)>)> = by_hash
-        .into_iter()
-        .filter_map(|((len, _), mut group)| {
-            group.sort_by(|a, b| a.2.cmp(&b.2));
-            let mut seen = std::collections::HashSet::new();
-            group.retain(|(dev, ino, _)| seen.insert((*dev, *ino)));
-            if group.len() >= 2 {
-                Some((len, group))
-            } else {
-                None
+    fn sha256_file(path: &Path, limiter: &IoLimiter) -> io::Result<[u8; 32]> {
+        let mut f = fs::File::open(path)?;
+        let mut left = f.metadata()?.len();
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            if left > 0 && !limiter.acquire(left.min(buf.len() as u64)) {
+                return Err(io::ErrorKind::TimedOut.into());
             }
-        })
-        .collect();
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                return Ok(hasher.finalize().into());
+            }
+            hasher.update(&buf[..n]);
+            left = left.saturating_sub(n as u64);
+        }
+    }
 
-    let duplicate_groups = dup_groups.len() as u64;
-    let files_deduped = AtomicU64::new(0);
-    let bytes_deduped = AtomicU64::new(0);
-    let errors = AtomicU64::new(0);
+    let started = std::time::Instant::now();
+    let limiter = IoLimiter::new(opts.limits.clone());
 
-    dup_groups.par_iter().for_each(|(len, group)| {
-        let donor = &group[0].2;
-        for (_, _, target) in &group[1..] {
-            if dry_run {
-                files_deduped.fetch_add(1, Ordering::Relaxed);
-                bytes_deduped.fetch_add(*len, Ordering::Relaxed);
-            } else {
-                match platform::dedupe_file_pair(donor, target, *len) {
-                    Ok(n) if n > 0 => {
-                        files_deduped.fetch_add(1, Ordering::Relaxed);
-                        bytes_deduped.fetch_add(n, Ordering::Relaxed);
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
+    let mut files_scanned = 0u64;
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for root in roots {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if !limiter.acquire_metadata() {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() && meta.len() >= opts.min_size {
+                    files_scanned += 1;
+                    if seen.insert((meta.dev(), meta.ino())) {
+                        by_size.entry(meta.len()).or_default().push(path);
                     }
                 }
             }
+        }
+    }
+    drop(seen);
+
+    let cache = platform::ExtentDeviceCache::default();
+    let already_shared = AtomicU64::new(0);
+    let duplicate_groups = AtomicU64::new(0);
+    let files_deduped = AtomicU64::new(0);
+    let bytes_deduped = AtomicU64::new(0);
+    let vanished = AtomicU64::new(0);
+    let errors = AtomicU64::new(0);
+    let add = |counter: &AtomicU64, n: u64| {
+        counter.fetch_add(n, Ordering::Relaxed);
+    };
+
+    // Extent lists are cheap to read, and spare reading data that is already shared.
+    let split_by_extents = |mut paths: Vec<PathBuf>| {
+        paths.sort();
+        let mut index: HashMap<Vec<platform::PhysicalExtent>, usize> = HashMap::new();
+        let mut sets: Vec<Shared> = Vec::new();
+        for path in paths {
+            if !limiter.acquire_metadata() {
+                break;
+            }
+            let extents = platform::file_physical_extents_cached(&path, Some(&cache))
+                .filter(|e| !e.is_empty());
+            match extents.map(|e| *index.entry(e).or_insert(sets.len())) {
+                Some(i) if i < sets.len() => {
+                    add(&already_shared, 1);
+                    sets[i].push(path);
+                }
+                _ => sets.push(vec![path]),
+            }
+        }
+        sets
+    };
+
+    let share = |len: u64, mut sets: Vec<Shared>| {
+        // Keep the copy most files already use, so the fewest are rewritten.
+        sets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+        // Held open for the whole group: a file deleted meanwhile still serves as the source.
+        let Some((kept, donor)) = sets.iter().enumerate().find_map(|(i, set)| {
+            let file = set.iter().find_map(|p| fs::File::open(p).ok())?;
+            Some((i, file))
+        }) else {
+            return;
+        };
+        let others = sets.iter().enumerate().filter(|(i, _)| *i != kept);
+        for target in others.flat_map(|(_, set)| set) {
+            if limiter.out_of_time() {
+                return;
+            }
+            let shared = if opts.dry_run {
+                Ok(len)
+            } else {
+                platform::dedupe_file_pair(&donor, target, len, &|bytes| limiter.acquire(bytes))
+            };
+            match shared {
+                Ok(0) => {}
+                Ok(n) => {
+                    add(&files_deduped, 1);
+                    add(&bytes_deduped, n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => add(&vanished, 1),
+                Err(_) => add(&errors, 1),
+            }
+        }
+    };
+
+    // Each size is finished before the next, biggest first, so a run cut short has still freed
+    // what it could.
+    let mut sizes: Vec<(u64, Vec<PathBuf>)> =
+        by_size.into_iter().filter(|(_, paths)| paths.len() >= 2).collect();
+    sizes.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    sizes.into_iter().par_bridge().for_each(|(len, paths)| {
+        let sets = split_by_extents(paths);
+        if sets.len() < 2 {
+            return;
+        }
+        let mut by_hash: HashMap<[u8; 32], Vec<Shared>> = HashMap::new();
+        for set in sets {
+            if let Some(digest) = set.iter().find_map(|p| sha256_file(p, &limiter).ok()) {
+                by_hash.entry(digest).or_default().push(set);
+            }
+        }
+        for sets in by_hash.into_values().filter(|sets| sets.len() >= 2) {
+            add(&duplicate_groups, 1);
+            share(len, sets);
         }
     });
 
     let b = bytes_deduped.load(Ordering::Relaxed);
     Ok(DedupeReport {
-        dry_run,
+        dry_run: opts.dry_run,
         files_scanned,
-        duplicate_groups,
+        files_already_shared: already_shared.load(Ordering::Relaxed),
+        duplicate_groups: duplicate_groups.load(Ordering::Relaxed),
         files_deduped: files_deduped.load(Ordering::Relaxed),
         bytes_deduped: b,
         mib_deduped: (b as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+        files_vanished: vanished.load(Ordering::Relaxed),
         errors: errors.load(Ordering::Relaxed),
+        stopped_early: limiter.out_of_time(),
+        paused_secs: limiter.paused().as_secs(),
+        elapsed_secs: started.elapsed().as_secs(),
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn dedupe_trees(
-    _roots: &[PathBuf],
-    _min_size: u64,
-    _dry_run: bool,
-) -> io::Result<DedupeReport> {
+pub fn dedupe_trees(_roots: &[PathBuf], _opts: &DedupeOptions) -> io::Result<DedupeReport> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "cow-wt dedupe requires Linux kernel FIDEDUPERANGE (in-place deduplication of live files is not supported on macOS/Windows)",
