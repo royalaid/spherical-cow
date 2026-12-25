@@ -106,7 +106,7 @@ Because this is a one-off tool tailored to one environment, here are the places 
 
 ## Optional: Cargo and C/C++ build store (frozen)
 
-`cow-wt` also carries a compiler cache for Rust, C and C++ builds. It is separate from the worktree features, off unless you run `cow-wt cargo` or set `RUSTC_WRAPPER=cow-wt`, and frozen: it gets fixes, not new features.
+`cow-wt` also carries a compiler cache for Rust, C and C++ builds. It is separate from the worktree features, off unless you opt in, and frozen: it gets fixes, not new features. `cow-wt cargo` turns on the Rust cache and, on Unix, the C/C++ object cache; setting `RUSTC_WRAPPER=cow-wt` yourself turns on the Rust cache only.
 
 ```sh
 # Run stock Cargo (LLVM rustc) with cow-wt's CoW content-addressed build store + C/C++ object cache
