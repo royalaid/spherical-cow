@@ -493,3 +493,67 @@ fn copy_ignored_does_not_hand_cargo_a_stale_binary() {
     let out = Command::new(exe).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "SOURCE-B");
 }
+
+/// `git check-attr --stdin` answers while it reads. With enough paths and attributes both pipes
+/// fill up, so `warm` must read the output while it is still sending the input.
+#[test]
+fn warm_does_not_hang_on_many_attributed_files() {
+    let Some((tmp, _)) = make_cow_tempdir() else {
+        eprintln!("skipping warm hang test (no supported CoW filesystem detected)");
+        return;
+    };
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    init_sample_repo(&repo, "attrs");
+    fs::write(repo.join(".gitattributes"), "* one two three four five=six\n").unwrap();
+    let dir = repo.join("a-fairly-long-directory-name-to-fill-the-pipe-sooner");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..3000 {
+        fs::write(dir.join(format!("a-fairly-long-file-name-{i:05}.txt")), "").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "many attributed files"]);
+
+    let mut warm = Command::new(bin())
+        .args(["warm", "--force"])
+        .arg(&repo)
+        .env("GIT_COW_CACHE_DIR", &cache)
+        .env("GIT_COW_POOL_SIZE", "0")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = warm.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed().as_secs() > 60 {
+            let _ = warm.kill();
+            let _ = warm.wait();
+            panic!("cow-wt warm hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    cleanup_cache(&cache);
+    assert!(status.success());
+}
+
+/// A cache miss runs stock git, whose own messages must not land in the JSON on stdout.
+#[test]
+fn add_prints_only_json_on_a_cache_miss() {
+    let td = tempfile::tempdir().unwrap();
+    let repo = td.path().join("repo");
+    init_sample_repo(&repo, "miss");
+    let out = Command::new(bin())
+        .arg("add")
+        .arg(&repo)
+        .arg(td.path().join("wt"))
+        .args(["--branch", "feat", "--ref", "main"])
+        .env("GIT_COW_CACHE_DIR", td.path().join("cache"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    assert!(report["mode"].as_str().unwrap().starts_with("plain_"));
+}

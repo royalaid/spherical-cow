@@ -94,13 +94,18 @@ fn run_git_with_env(
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    if let Some(data) = stdin_bytes {
-        use std::io::Write;
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(data);
+    // Feed stdin while reading output: `git check-attr --stdin` answers as it reads, so writing
+    // everything first deadlocks once both pipes are full.
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        if let (Some(mut sin), Some(data)) = (stdin, stdin_bytes) {
+            scope.spawn(move || {
+                use std::io::Write;
+                let _ = sin.write_all(data);
+            });
         }
-    }
-    child.wait_with_output()
+        child.wait_with_output()
+    })
 }
 
 fn is_hex40(s: &str) -> bool {
@@ -1364,7 +1369,10 @@ fn plain_worktree_add(repo: &Path, dest: &Path, opts: &AddOptions) -> io::Result
         }
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let status = git_cmd(repo, &arg_refs, true).status()?;
+    // Our stdout carries the JSON report, so git's "HEAD is now at" goes to stderr.
+    let status = git_cmd(repo, &arg_refs, true)
+        .stdout(io::stderr())
+        .status()?;
     if !status.success() {
         return Err(io::Error::other(format!(
             "git worktree add failed for {} -> {}",
